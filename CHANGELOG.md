@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-10-15
+
 ### Added
 
 - `StorageError` (a `StashError`) for failures of the underlying database.
@@ -102,7 +104,8 @@ Initial release.
   [ADR-0001](docs/adr/ADR-0001-storage-schema.md).
 - Fully type-hinted (`py.typed`), with zero runtime dependencies.
 
-[Unreleased]: https://github.com/JoeyMeijers/objstash/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/JoeyMeijers/objstash/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/JoeyMeijers/objstash/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/JoeyMeijers/objstash/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/JoeyMeijers/objstash/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/JoeyMeijers/objstash/releases/tag/v0.1.0
