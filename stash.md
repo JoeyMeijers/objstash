@@ -59,7 +59,7 @@ Stash solves one thing:
 ## Example Usage
 
 ```python
-from stash import Stash
+from objstash import Stash
 
 stash = Stash()
 

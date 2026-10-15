@@ -21,6 +21,22 @@ jobs:
       - name: Mypy (strict)
         run: uv run mypy
 
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Bandit (static security analysis)
+        run: uvx bandit -r objstash
+      - name: pip-audit (dependency vulnerabilities)
+        # Audits the locked dev/test dependencies; the package itself has no
+        # runtime dependencies.
+        run: |
+          uv export --format requirements-txt --frozen --no-emit-project > requirements-audit.txt
+          uvx pip-audit --disable-pip -r requirements-audit.txt
+
   test:
     runs-on: ubuntu-latest
     strategy:

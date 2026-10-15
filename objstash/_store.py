@@ -66,7 +66,12 @@ def _prefix_upper_bound(prefix: str) -> str | None:
 
 
 def _prefix_clause(prefix: str) -> tuple[str, tuple[str, ...]]:
-    """Build a ``WHERE`` condition and its parameters matching keys under ``prefix``."""
+    """Build a ``WHERE`` condition and its parameters matching keys under ``prefix``.
+
+    The condition is always one of two fixed strings and every value is a bound
+    parameter, so callers may interpolate it into SQL safely (hence the
+    ``nosec B608`` markers at the call sites).
+    """
     bound = _prefix_upper_bound(prefix)
     if bound is None:
         return "key >= ?", (prefix,)
@@ -149,16 +154,15 @@ class Store:
         """Return all keys starting with ``prefix`` (all keys if empty)."""
         with self._lock:
             where, params = _prefix_clause(prefix)
-            rows = self._conn.execute(
-                f"SELECT key FROM stash WHERE {where} ORDER BY key", params
-            ).fetchall()
+            query = f"SELECT key FROM stash WHERE {where} ORDER BY key"  # nosec B608
+            rows = self._conn.execute(query, params).fetchall()
         return [row[0] for row in rows]
 
     def has_prefix(self, prefix: str) -> bool:
         """Return whether any key starts with ``prefix``."""
         with self._lock:
             where, params = _prefix_clause(prefix)
-            query = f"SELECT 1 FROM stash WHERE {where} LIMIT 1"
+            query = f"SELECT 1 FROM stash WHERE {where} LIMIT 1"  # nosec B608
             row = self._conn.execute(query, params).fetchone()
         return row is not None
 
@@ -166,7 +170,8 @@ class Store:
         """Delete every key starting with ``prefix``; return how many were removed."""
         with self._lock:
             where, params = _prefix_clause(prefix)
-            cursor = self._conn.execute(f"DELETE FROM stash WHERE {where}", params)
+            query = f"DELETE FROM stash WHERE {where}"  # nosec B608
+            cursor = self._conn.execute(query, params)
             return cursor.rowcount
 
     def checkpoint(self) -> None:
