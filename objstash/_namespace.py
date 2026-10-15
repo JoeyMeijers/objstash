@@ -90,8 +90,15 @@ class _Node:
         Encoding happens before anything is deleted, so an unserializable value
         leaves the old data intact; the deletes and the write share a single
         transaction, so other readers never observe the path half-replaced.
+
+        If ``key`` already holds exactly this payload, nothing is written. This
+        makes ``stash.tags += [x]`` cost one write: the proxy's ``__iadd__``
+        saves, then Python reassigns the same value. A stored value row implies
+        no descendants or ancestor scalars exist, so there is nothing to clear.
         """
         codec, payload = encode(value)
+        if self._store.get(key) == (codec, payload):
+            return
         parts = key.split(".")
         with self._store.transaction():
             self._store.delete_prefix(key + ".")
@@ -198,14 +205,20 @@ class _Node:
 
     def to_dict(self) -> dict[str, Any]:
         """Return this node's subtree as a plain nested dictionary (no proxies)."""
+        start = len(self._scan)
+        rows = [
+            (full[start:].split("."), codec, payload)
+            for full, codec, payload in self._store.items_with_prefix(self._scan)
+        ]
+        # Sorting by path segments (not by the raw key) yields the same order
+        # as keys() at every level: "a" sorts before "a-b", but "a.x" does not.
+        rows.sort(key=lambda row: row[0])
         result: dict[str, Any] = {}
-        for name in self.keys():
-            key = self._key(name)
-            row = self._store.get(key)
-            if row is not None:
-                result[name] = decode(row[0], row[1])
-            else:
-                result[name] = Namespace(self._store, key).to_dict()
+        for path, codec, payload in rows:
+            parent = result
+            for segment in path[:-1]:
+                parent = parent.setdefault(segment, {})
+            parent[path[-1]] = decode(codec, payload)
         return result
 
     def __iter__(self) -> Iterator[str]:

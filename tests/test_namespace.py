@@ -238,3 +238,21 @@ def test_nested_persistence_across_reopen(tmp_path: Path) -> None:
     assert second.settings.window.width == 1200
     assert second.to_dict() == {"settings": {"theme": "dark", "window": {"width": 1200}}}
     second.close()
+
+
+def test_to_dict_orders_by_path_segment(stash: Stash) -> None:
+    # "a-b" < "a.x" as raw keys, but the segment "a" sorts before "a-b".
+    stash["a-b"] = 1
+    stash.a.x = 2
+    assert list(stash.to_dict()) == stash.keys() == ["a", "a-b"]
+    assert stash.to_dict() == {"a": {"x": 2}, "a-b": 1}
+
+
+def test_to_dict_uses_one_query(stash: Stash) -> None:
+    for i in range(5):
+        stash[f"section{i}.value"] = i
+        stash[f"top{i}"] = i
+    statements: list[str] = []
+    stash._store._conn.set_trace_callback(statements.append)
+    stash.to_dict()
+    assert len(statements) == 1

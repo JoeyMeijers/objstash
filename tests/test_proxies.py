@@ -272,3 +272,43 @@ def test_proxy_equals_proxy(stash: Stash) -> None:
     assert stash.a == stash.b
     stash.c = [9]
     assert stash.a != stash.c
+
+
+# -- write counts --------------------------------------------------------------
+
+
+def _record_statements(stash: Stash) -> list[str]:
+    """Capture every SQL statement the stash's connection executes from now on."""
+    statements: list[str] = []
+    stash._store._conn.set_trace_callback(statements.append)
+    return statements
+
+
+def _writes(statements: list[str]) -> list[str]:
+    return [sql for sql in statements if sql.startswith(("INSERT", "DELETE"))]
+
+
+def test_augmented_assignment_writes_once(stash: Stash) -> None:
+    # Regression: `+=` saved in the proxy's __iadd__ and again when Python
+    # reassigned the attribute.
+    stash.tags = ["a"]
+    statements = _record_statements(stash)
+    stash.tags += ["b"]
+    assert len(_writes(statements)) == 1
+    assert stash.tags == ["a", "b"]
+
+
+def test_reassigning_identical_value_writes_nothing(stash: Stash) -> None:
+    stash.theme = "dark"
+    statements = _record_statements(stash)
+    stash.theme = "dark"
+    assert _writes(statements) == []
+
+
+def test_reassigning_stale_proxy_still_writes(stash: Stash) -> None:
+    # The skip compares against what is stored, not where the proxy came from.
+    stash.tags = ["a"]
+    stale = stash.tags
+    stash.tags = ["replaced"]
+    stash.tags = stale
+    assert stash.tags == ["a"]

@@ -158,6 +158,14 @@ class Store:
             rows = self._conn.execute(query, params).fetchall()
         return [row[0] for row in rows]
 
+    def items_with_prefix(self, prefix: str) -> list[tuple[str, str, str]]:
+        """Return ``(key, codec, payload)`` for every key starting with ``prefix``."""
+        with self._lock:
+            where, params = _prefix_clause(prefix)
+            query = f"SELECT key, codec, value FROM stash WHERE {where} ORDER BY key"  # nosec B608
+            rows = self._conn.execute(query, params).fetchall()
+        return [(row[0], row[1], row[2]) for row in rows]
+
     def has_prefix(self, prefix: str) -> bool:
         """Return whether any key starts with ``prefix``."""
         with self._lock:

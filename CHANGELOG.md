@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `to_dict()` (and therefore `repr()` of a namespace) reads the whole subtree
+  in one query instead of one query per child.
+- Assigning a value identical to what is already stored writes nothing. In
+  particular `stash.tags += [x]` now commits once instead of twice.
+
 ## [0.2.1] - 2026-10-15
 
 ### Fixed
