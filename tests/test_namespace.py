@@ -178,13 +178,42 @@ def test_namespace_equality_with_other_type_is_false(stash: Stash) -> None:
 
 
 def test_key_segment_with_underscore_is_not_a_wildcard(stash: Stash) -> None:
-    # Underscores are valid in keys; the LIKE prefix scan must not treat them
-    # as wildcards when listing/deleting a namespace.
+    # Underscores are valid in keys; the prefix scan must not treat them as
+    # wildcards when listing/deleting a namespace.
     stash.a_b.x = 1
     stash.aXb.y = 2  # would match "a_b%" if "_" were an unescaped wildcard
     assert stash.a_b.to_dict() == {"x": 1}
     del stash.a_b
     assert "aXb" in stash  # the sibling survived
+
+
+def test_namespace_prefix_is_case_sensitive(stash: Stash) -> None:
+    # Regression: prefix scans used SQLite LIKE, which ignores ASCII case, so a
+    # differently-cased sibling was reported, listed, and even deleted.
+    stash.settings.theme = "dark"
+    assert "Settings" not in stash
+    assert not stash.Settings
+    assert stash.Settings.keys() == []
+    del stash.Settings
+    stash.Settings = 1  # replacing "Settings.*" must not touch "settings.*"
+    assert stash.settings.theme == "dark"
+    assert stash.to_dict() == {"Settings": 1, "settings": {"theme": "dark"}}
+
+
+def test_failed_assignment_keeps_existing_namespace(stash: Stash) -> None:
+    # Regression: the old subtree was deleted before encoding the new value, so
+    # an unserializable value destroyed data and then raised.
+    stash.cfg.a = 1
+    with pytest.raises(TypeError):
+        stash.cfg = object()
+    assert stash.cfg.to_dict() == {"a": 1}
+
+
+def test_failed_assignment_keeps_ancestor_scalar(stash: Stash) -> None:
+    stash.cfg = "scalar"
+    with pytest.raises(TypeError):
+        stash["cfg.child"] = object()
+    assert stash.cfg == "scalar"
 
 
 def test_namespace_clear_removes_only_its_subtree(stash: Stash) -> None:

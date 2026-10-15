@@ -128,3 +128,36 @@ def test_concurrent_batches_are_serialized(tmp_path: Path) -> None:
     # increments are lost.
     assert stash.counter == 4 * iterations
     stash.close()
+
+
+def test_concurrent_batches_across_connections(tmp_path: Path) -> None:
+    # Regression: a deferred BEGIN failed with "database is locked" when another
+    # connection wrote between this batch's read and its write. Each thread opens
+    # its own Stash, so the in-process lock does not serialize them.
+    db = str(tmp_path / "shared.db")
+    with Stash(db) as setup:
+        setup.counter = 0
+    iterations = 50
+    errors: list[BaseException] = []
+
+    def bump() -> None:
+        stash = Stash(db)
+        try:
+            for _ in range(iterations):
+                with stash.batch():
+                    stash.counter += 1
+        except BaseException as exc:  # surfaced via the assertion below
+            errors.append(exc)
+        finally:
+            stash.close()
+
+    threads = [threading.Thread(target=bump) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    reader = Stash(db)
+    assert reader.counter == 4 * iterations
+    reader.close()

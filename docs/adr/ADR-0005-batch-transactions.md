@@ -22,8 +22,13 @@ without abandoning the zero-ceremony default.
 **Add `stash.batch()`, a context manager that runs its block inside one explicit
 SQLite transaction.**
 
-- On entry it issues `BEGIN`; on clean exit `COMMIT`; on any exception
-  `ROLLBACK`. All writes in the block — including mutation-proxy re-saves —
+- On entry it issues `BEGIN IMMEDIATE`; on clean exit `COMMIT`; on any
+  exception `ROLLBACK`. (Amended in 0.2.1: a plain deferred `BEGIN` starts as a
+  read transaction and fails immediately with `database is locked` when another
+  connection writes before it upgrades to a writer; SQLite does not retry that
+  case. `IMMEDIATE` takes the write lock on entry, so cross-process batches wait
+  on the busy timeout and read-modify-write blocks such as `stash.n += 1` are
+  atomic across connections, not just across threads.) All writes in the block — including mutation-proxy re-saves —
   land in that single transaction.
 - **Reentrant**: nested `batch()` calls join the outer transaction via a depth
   counter; only the outermost commits, and an exception anywhere rolls the whole
@@ -50,8 +55,9 @@ SQLite transaction.**
 - The lock is held across user code inside the block, so other threads writing
   to the same `Stash` wait. This serializes concurrent batches (no lost
   updates) at the cost of parallelism — acceptable for local app state.
-- A long-running or blocking operation inside `batch()` stalls other writers;
-  callers should keep batches short.
+- A long-running or blocking operation inside `batch()` stalls other writers,
+  including other processes (the write lock is held from entry, even for a
+  read-only batch); callers should keep batches short.
 - Proxy mutations still re-encode the whole value per change (ADR-0004); batch
   reduces commits, not re-encoding work.
 

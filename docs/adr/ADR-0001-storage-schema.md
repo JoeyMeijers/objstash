@@ -21,12 +21,23 @@ CREATE TABLE stash (key TEXT PRIMARY KEY, value, codec TEXT NOT NULL)
 
 - `key` is the full path. Phase 1 uses flat keys; nested namespaces will use
   `.` as a separator (`settings.theme`), so `.` is reserved in keys from day
-  one. Namespaces become prefix scans (`WHERE key LIKE 'settings.%'`).
+  one. Namespaces become prefix scans over a key range
+  (`WHERE key >= 'settings.' AND key < 'settings/'`; see *Prefix scans* below).
 - `value` is declared with no type to keep SQLite's NONE affinity. We bind the
   JSON payload as a string, so it is stored with TEXT storage class and the
   database stays directly readable with the `sqlite3` CLI.
 - `codec` names the top-level serialization (`"json"` today) so we can add
   alternative encodings later without a migration.
+
+**Prefix scans (amended in 0.2.1):** prefix queries were originally written
+with `LIKE ... ESCAPE`. That was wrong on two counts: SQLite's `LIKE` is
+case-insensitive for ASCII, so `Settings.` matched (and `del`/assignment
+deleted) `settings.*`; and `LIKE` with `ESCAPE` cannot use the primary-key
+index, so every namespace operation scanned the whole table. Prefix queries now
+use a half-open range `key >= prefix AND key < successor(prefix)`, where the
+successor increments the prefix's last code point (skipping the UTF-16
+surrogate block). The BINARY collation compares UTF-8 bytes, whose order matches
+code-point order, so the range is exact, case-sensitive, and index-backed.
 
 **Durability:** the connection runs in autocommit mode (`isolation_level=None`)
 with `PRAGMA journal_mode=WAL` and `PRAGMA synchronous=NORMAL`. Each assignment
@@ -35,6 +46,10 @@ commits immediately, satisfying the "no explicit save" promise.
 **Concurrency:** WAL allows many concurrent readers with a single writer. Reads
 are read-through (every access queries SQLite) so processes observe each other's
 writes without cache-invalidation logic; the conflict policy is last-write-wins.
+An assignment that touches several rows (replacing a namespace, or clearing an
+ancestor scalar) runs in one transaction, and the value is encoded before any
+row is deleted, so a failed or concurrent assignment never leaves a path
+half-replaced.
 A process-wide `threading.Lock` guards the shared connection
 (`check_same_thread=False`) for thread safety.
 

@@ -148,8 +148,10 @@ with stash.batch():
     stash.ledger.append({"delta": -100})   # both land together, or neither
 ```
 
-Batches are reentrant (nested ones join the outer transaction). The connection
-lock is held for the block, so concurrent writers wait — keep batches short.
+Batches are reentrant (nested ones join the outer transaction). The block holds
+the database write lock from start to finish, so concurrent writers — other
+threads or other processes — wait, and a read-modify-write such as
+`stash.counter += 1` inside a batch is atomic. Keep batches short.
 
 ### Deleting and clearing
 
@@ -275,7 +277,7 @@ uv run python examples/resumable_job.py
 
 ## Status
 
-Early (0.1, alpha). Implemented today: top-level keys, nested namespaces
+Early (0.2, alpha). Implemented today: top-level keys, nested namespaces
 (`stash.settings.theme`), transparent mutation persistence
 (`stash.tags.append(...)`), atomic `batch()` writes, and the type registry — all
 with automatic persistence. See [docs/adr/](docs/adr/) for design decisions.

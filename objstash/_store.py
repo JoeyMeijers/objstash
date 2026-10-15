@@ -18,7 +18,12 @@ reentrant process-wide lock guards the shared connection for thread safety.
 The :meth:`Store.transaction` context manager opens an explicit transaction so a
 batch of writes commits once, atomically. Because a transaction is global to the
 shared connection, the lock is held for the batch's whole duration; other threads
-block rather than having their writes swept into the batch. See ADR-0005.
+block rather than having their writes swept into the batch. Transactions begin
+``IMMEDIATE`` so a batch on another connection waits for the write lock instead
+of failing mid-block. See ADR-0005.
+
+Prefix queries (namespaces) use key ranges rather than ``LIKE``; see
+:func:`_prefix_upper_bound` for why.
 """
 
 from __future__ import annotations
@@ -31,23 +36,41 @@ from pathlib import Path
 
 _SCHEMA = "CREATE TABLE IF NOT EXISTS stash (key TEXT PRIMARY KEY, value, codec TEXT NOT NULL)"
 
-#: Backslash used as the LIKE escape character in prefix queries.
-_LIKE_ESCAPE = "\\"
+#: Highest Unicode code point; it has no successor.
+_MAX_CHAR = 0x10FFFF
+
+#: UTF-16 surrogates cannot be encoded to UTF-8, so the successor search skips them.
+_SURROGATES = range(0xD800, 0xE000)
 
 
-def _like_pattern(prefix: str) -> str:
-    """Build a LIKE pattern matching every key starting with ``prefix``.
+def _prefix_upper_bound(prefix: str) -> str | None:
+    """Return the smallest string greater than every string starting with ``prefix``.
 
-    The wildcard characters ``%`` and ``_`` (and the escape character itself)
-    are escaped, because key segments may legitimately contain them. An empty
-    prefix yields ``"%"``, which matches all rows.
+    Prefix queries are written as ``key >= prefix AND key < bound`` rather than
+    ``LIKE``: SQLite's ``LIKE`` is case-insensitive for ASCII (so ``Settings.``
+    would match ``settings.theme``) and, with an ``ESCAPE`` clause, cannot use
+    the primary-key index. A range compares with the BINARY collation, whose
+    UTF-8 byte order matches code-point order, so it is exact and index-backed.
+
+    Returns ``None`` when no bound exists (empty prefix, or every character is
+    the maximum code point), meaning the range is open-ended.
     """
-    escaped = (
-        prefix.replace(_LIKE_ESCAPE, _LIKE_ESCAPE * 2)
-        .replace("%", _LIKE_ESCAPE + "%")
-        .replace("_", _LIKE_ESCAPE + "_")
-    )
-    return escaped + "%"
+    chars = list(prefix)
+    while chars:
+        code = ord(chars.pop()) + 1
+        if code in _SURROGATES:
+            code = _SURROGATES.stop
+        if code <= _MAX_CHAR:
+            return "".join(chars) + chr(code)
+    return None
+
+
+def _prefix_clause(prefix: str) -> tuple[str, tuple[str, ...]]:
+    """Build a ``WHERE`` condition and its parameters matching keys under ``prefix``."""
+    bound = _prefix_upper_bound(prefix)
+    if bound is None:
+        return "key >= ?", (prefix,)
+    return "key >= ? AND key < ?", (prefix, bound)
 
 
 class Store:
@@ -69,11 +92,17 @@ class Store:
 
         Reentrant: nested calls join the outer transaction and only the
         outermost commits. Any exception rolls the whole transaction back. The
-        connection lock is held for the duration, so concurrent writers wait.
+        connection lock is held for the duration, so concurrent writers wait, and
+        the database write lock is taken on entry, so reads inside the block see
+        a state no other connection can change before it commits.
         """
         with self._lock:
             if self._depth == 0:
-                self._conn.execute("BEGIN")
+                # IMMEDIATE takes the write lock up front. A deferred BEGIN starts
+                # as a reader and fails with "database is locked" (without waiting)
+                # if another connection writes before this one upgrades, which
+                # breaks read-modify-write blocks such as ``stash.n += 1``.
+                self._conn.execute("BEGIN IMMEDIATE")
             self._depth += 1
             try:
                 yield
@@ -119,28 +148,25 @@ class Store:
     def keys_with_prefix(self, prefix: str) -> list[str]:
         """Return all keys starting with ``prefix`` (all keys if empty)."""
         with self._lock:
+            where, params = _prefix_clause(prefix)
             rows = self._conn.execute(
-                "SELECT key FROM stash WHERE key LIKE ? ESCAPE ? ORDER BY key",
-                (_like_pattern(prefix), _LIKE_ESCAPE),
+                f"SELECT key FROM stash WHERE {where} ORDER BY key", params
             ).fetchall()
         return [row[0] for row in rows]
 
     def has_prefix(self, prefix: str) -> bool:
         """Return whether any key starts with ``prefix``."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT 1 FROM stash WHERE key LIKE ? ESCAPE ? LIMIT 1",
-                (_like_pattern(prefix), _LIKE_ESCAPE),
-            ).fetchone()
+            where, params = _prefix_clause(prefix)
+            query = f"SELECT 1 FROM stash WHERE {where} LIMIT 1"
+            row = self._conn.execute(query, params).fetchone()
         return row is not None
 
     def delete_prefix(self, prefix: str) -> int:
         """Delete every key starting with ``prefix``; return how many were removed."""
         with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM stash WHERE key LIKE ? ESCAPE ?",
-                (_like_pattern(prefix), _LIKE_ESCAPE),
-            )
+            where, params = _prefix_clause(prefix)
+            cursor = self._conn.execute(f"DELETE FROM stash WHERE {where}", params)
             return cursor.rowcount
 
     def checkpoint(self) -> None:

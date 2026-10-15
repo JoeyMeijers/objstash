@@ -86,18 +86,24 @@ class _Node:
         Assigning a scalar where a namespace lived clears the old subtree;
         assigning into a path clears any scalar sitting on an ancestor, so a
         path is unambiguously either a value or a namespace.
+
+        Encoding happens before anything is deleted, so an unserializable value
+        leaves the old data intact; the deletes and the write share a single
+        transaction, so other readers never observe the path half-replaced.
         """
-        self._store.delete_prefix(key + ".")
-        parts = key.split(".")
-        for depth in range(1, len(parts)):
-            self._store.delete(".".join(parts[:depth]))
         codec, payload = encode(value)
-        self._store.put(key, codec, payload)
+        parts = key.split(".")
+        with self._store.transaction():
+            self._store.delete_prefix(key + ".")
+            for depth in range(1, len(parts)):
+                self._store.delete(".".join(parts[:depth]))
+            self._store.put(key, codec, payload)
 
     def _delete(self, key: str) -> bool:
         """Delete the scalar and/or subtree at ``key``; return whether anything went."""
-        removed_scalar = self._store.delete(key)
-        removed_children = self._store.delete_prefix(key + ".")
+        with self._store.transaction():
+            removed_scalar = self._store.delete(key)
+            removed_children = self._store.delete_prefix(key + ".")
         return removed_scalar or removed_children > 0
 
     def _exists(self, key: str) -> bool:

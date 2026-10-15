@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-10-15
+
+### Fixed
+
+- Namespace lookups were case-insensitive: with `stash.settings.theme` stored,
+  `"Settings" in stash` was true and `stash.Settings = 1` or `del stash.Settings`
+  deleted `settings.theme`. Prefix queries are now exact and case-sensitive,
+  and they use the primary-key index instead of scanning the whole table.
+- Assigning a value that cannot be serialized (`stash.cfg = object()`) deleted
+  the existing value or namespace before raising. The value is now encoded
+  first, and replacing a path happens in a single transaction.
+- `batch()` blocks on separate connections (other processes, or other `Stash`
+  objects on the same file) failed with `database is locked` instead of waiting
+  their turn. Batches now take the write lock on entry, so read-modify-write
+  blocks like `stash.counter += 1` are atomic across processes.
+
 ## [0.2.0] - 2026-06-28
 
 First release published to PyPI, under the distribution name `objstash`
@@ -53,6 +69,7 @@ Initial release.
   [ADR-0001](docs/adr/ADR-0001-storage-schema.md).
 - Fully type-hinted (`py.typed`), with zero runtime dependencies.
 
-[Unreleased]: https://github.com/JoeyMeijers/objstash/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/JoeyMeijers/objstash/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/JoeyMeijers/objstash/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/JoeyMeijers/objstash/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/JoeyMeijers/objstash/releases/tag/v0.1.0

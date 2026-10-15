@@ -18,4 +18,4 @@ from ._namespace import Namespace
 from ._stash import Stash
 
 __all__ = ["Stash", "Namespace", "register_type", "StashError", "UnsupportedTypeError"]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
