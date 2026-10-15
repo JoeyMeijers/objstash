@@ -37,6 +37,20 @@ re-serializes the whole top-level value on every change.**
   `__stash_proxy__` marker, so assigning a proxy elsewhere stores its underlying
   value without a circular import between `_codecs` and `_proxies`.
 - **`to_dict()` returns plain containers**, never proxies.
+- **Proxies implement the container ABCs (amended in 0.3.0).** `ListProxy`,
+  `DictProxy` and `SetProxy` also inherit from `MutableSequence`,
+  `MutableMapping` and `MutableSet`. They still use composition for storage
+  (see *Alternatives*); the ABCs only contribute the interface and the
+  non-mutating mixins. Consequences of that choice:
+  - Every ABC mutator mixin is overridden or routes through an overridden
+    primitive (`__setitem__`, `add`, ...), so no mutation path bypasses `save`.
+  - Set operators (`|`, `&`, `-`, `^`) return plain `set`s via an overridden
+    `_from_iterable`; dict `values()`/`items()` are the ABC views, which read
+    through `__getitem__` and therefore still hand out proxies.
+  - `copy()`, `copy.copy` and `copy.deepcopy` return plain containers. Before
+    this, `deepcopy` cloned the proxy together with its `save` callback.
+  - Builtin in-place operators reject proxies as operands, so in-place set
+    operators unwrap the right-hand side (`stash.a |= stash.b`).
 
 Reads that vivify (a missing namespace) are unaffected; only stored container
 *values* are proxied.
@@ -58,7 +72,11 @@ Reads that vivify (a missing namespace) are unaffected; only stored container
 - Snapshot semantics can surprise: a value captured before an external write is
   stale, and mutating it rewrites the whole key (last-write-wins).
 - The proxy must mirror the container API; an unimplemented method would not
-  persist. The mutator surface is covered by tests to prevent silent gaps.
+  persist. The mutator surface is covered by tests to prevent silent gaps, and
+  the ABC bases (0.3.0) supply the read-only surface.
+- A proxy passes `isinstance(x, collections.abc.MutableMapping)` (and the
+  sequence/set equivalents) but not `isinstance(x, dict)`; code that requires a
+  concrete builtin (e.g. `json.dumps`) needs `.copy()` or `copy.deepcopy()`.
 - A stored `dict` value uses item access (`stash.cfg["k"]`), while a namespace
   uses attribute access (`stash.settings.k`). The distinction — cohesive blob
   vs independently-keyed section — is documented.

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import copy
+import json
+from collections.abc import Callable, Iterator, MutableMapping, MutableSequence, MutableSet
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -312,3 +315,123 @@ def test_reassigning_stale_proxy_still_writes(stash: Stash) -> None:
     stash.tags = ["replaced"]
     stash.tags = stale
     assert stash.tags == ["a"]
+
+
+# -- container ABCs, copies, and the non-mutating API --------------------------
+
+
+def test_proxies_satisfy_collection_abcs(stash: Stash) -> None:
+    stash.items = [1]
+    stash.cfg = {"a": 1}
+    stash.tags = {"x"}
+    assert isinstance(stash.items, MutableSequence)
+    assert isinstance(stash.cfg, MutableMapping)
+    assert isinstance(stash.tags, MutableSet)
+
+
+@pytest.mark.parametrize("make_copy", [lambda v: v.copy(), copy.copy, copy.deepcopy])
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [([1, [2]], list), ({"a": {"b": 1}}, dict), ({1, 2}, set)],
+)
+def test_copies_are_plain_and_detached(
+    stash: Stash, make_copy: Callable[[Any], Any], value: Any, kind: type
+) -> None:
+    stash.v = value
+    duplicate = make_copy(stash.v)
+    assert type(duplicate) is kind
+    assert duplicate == value
+    json_safe = kind is not set
+    if json_safe:
+        json.dumps(duplicate)  # the point of a plain copy
+
+
+def test_deepcopy_does_not_write_back(stash: Stash) -> None:
+    # Regression: deepcopy cloned the proxy with its save callback.
+    stash.cfg = {"a": {"b": 1}}
+    duplicate = copy.deepcopy(stash.cfg)
+    duplicate["a"]["b"] = 2
+    assert stash.cfg == {"a": {"b": 1}}
+
+
+def test_list_read_only_api(stash: Stash) -> None:
+    stash.items = [1, 2, [3], 2]
+    items = stash.items
+    assert items.index(2) == 1
+    assert items.index(2, 2) == 3
+    assert items.index([3]) == 2
+    assert items.index(items[2]) == 2  # a proxied element is found too
+    assert items.count(2) == 2
+    assert [0] + items == [0, 1, 2, [3], 2]
+    assert items * 2 == [1, 2, [3], 2] * 2
+    assert 2 * items == [1, 2, [3], 2] * 2
+
+
+def test_dict_views_and_merge_operators(stash: Stash) -> None:
+    stash.cfg = {"a": [1], "b": 2}
+    cfg = stash.cfg
+    assert list(cfg.values()) == [[1], 2]
+    assert dict(cfg.items()) == {"a": [1], "b": 2}
+    assert cfg | {"c": 3} == {"a": [1], "b": 2, "c": 3}
+    assert {"z": 0} | cfg == {"z": 0, "a": [1], "b": 2}
+    # Values reached through a view are still proxies, so mutation persists.
+    for value in cfg.values():
+        if isinstance(value, MutableSequence):
+            value.append(9)
+    assert stash.cfg["a"] == [1, 9]
+
+
+def test_set_operators_return_plain_sets(stash: Stash) -> None:
+    # Regression: `stash.tags | {...}` raised TypeError.
+    stash.tags = {1, 2}
+    tags = stash.tags
+    for result, expected in [
+        (tags | {3}, {1, 2, 3}),
+        (tags & {2, 3}, {2}),
+        (tags - {1}, {2}),
+        (tags ^ {2, 3}, {1, 3}),
+        ({3} | tags, {1, 2, 3}),
+        (tags.union({3}), {1, 2, 3}),
+        (tags.intersection({2, 3}), {2}),
+        (tags.difference({1}), {2}),
+        (tags.symmetric_difference({2, 3}), {1, 3}),
+    ]:
+        assert type(result) is set
+        assert result == expected
+    assert tags.issubset({1, 2, 3})
+    assert tags.issuperset({1})
+    assert tags <= {1, 2, 3}
+    assert tags.isdisjoint({7})
+    assert stash.tags == {1, 2}  # none of the above mutated anything
+
+
+@pytest.mark.parametrize(
+    ("method", "arg", "expected"),
+    [
+        ("intersection_update", {2, 3}, {2}),
+        ("difference_update", {1}, {2}),
+        ("symmetric_difference_update", {2, 3}, {1, 3}),
+    ],
+)
+def test_set_update_methods_persist(
+    stash: Stash, method: str, arg: set[int], expected: set[int]
+) -> None:
+    stash.tags = {1, 2}
+    getattr(stash.tags, method)(arg)
+    assert stash.tags == expected
+
+
+def test_in_place_set_operators_accept_another_proxy(stash: Stash) -> None:
+    stash.a = {1, 2}
+    stash.b = {2, 3}
+    tags = stash.a
+    tags |= stash.b
+    assert stash.a == {1, 2, 3}
+    tags &= stash.b
+    assert stash.a == {2, 3}
+    tags ^= stash.b
+    assert stash.a == set()
+    stash.a = {1, 2}
+    tags = stash.a
+    tags -= stash.b
+    assert stash.a == {1}

@@ -126,7 +126,11 @@ stash.cfg["users"].append({"name": "c"})
 ```
 
 Proxies behave like the underlying container (`==`, iteration, `len`, `in`,
-slicing). Two caveats: a stored **dict value** uses item access
+slicing, `index`/`count`, set operators, dict views) and are registered as
+`collections.abc.MutableSequence`, `MutableMapping`, and `MutableSet`. They are
+not `list`/`dict`/`set` instances, though: when you need a plain container (for
+`json.dumps`, say), take a copy — `.copy()`, `copy.copy()`, and
+`copy.deepcopy()` all return plain, detached containers. Two more caveats: a stored **dict value** uses item access
 (`stash.config["lang"]`) while a **namespace** uses attribute access
 (`stash.settings.lang`); and each mutation rewrites the entire top-level value,
 so very hot loops are better wrapped in `batch()` (below). Reads are

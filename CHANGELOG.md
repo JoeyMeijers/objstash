@@ -9,8 +9,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `StorageError` (a `StashError`) for failures of the underlying database.
+- Stored lists, dicts and sets now implement `collections.abc.MutableSequence`,
+  `MutableMapping` and `MutableSet`, adding `index`/`count`, the set operators
+  (`|`, `&`, `-`, `^`, comparisons), `union`/`intersection`/... and their
+  `*_update` variants, and `dict` `|`. `.copy()`, `copy.copy()` and
+  `copy.deepcopy()` return plain containers.
 - `Stash(path)` accepts any `os.PathLike`, such as `pathlib.Path`, in its type
   signature (it already worked at runtime).
+
+### Fixed
+
+- `copy.deepcopy()` of a stored container returned a proxy whose changes were
+  not saved; instead, mutating it wrote the original snapshot back to the key,
+  overwriting any newer value. It now returns a plain container.
+- `stash.a |= stash.b` (two stored sets) raised `TypeError`.
 
 ### Changed
 
@@ -18,9 +30,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `sqlite3` exceptions. Code catching `sqlite3.Error` should catch
   `StorageError` (or `StashError`); the original error is chained as
   `__cause__`. Using a stash after `close()` raises `StorageError`.
+- **Breaking:** `values()` and `items()` of a stored dict return views (like
+  `dict`) instead of lists, so they can no longer be indexed. Values reached through them are still persisted on mutation.
 - **Breaking:** a stored value that cannot be decoded raises `StashError` naming
   the key, instead of a raw `json.JSONDecodeError`, `KeyError`, or `ValueError`.
-
 - `to_dict()` (and therefore `repr()` of a namespace) reads the whole subtree
   in one query instead of one query per child.
 - Assigning a value identical to what is already stored writes nothing. In

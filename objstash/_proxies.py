@@ -17,6 +17,14 @@ fresh copy. Aliases obtained from the *same* read share state; values fetched by
 an earlier read are not retro-updated by a later write (last-write-wins, per
 ADR-0001).
 
+Each proxy also inherits from the matching ``collections.abc`` base
+(``MutableSequence``, ``MutableMapping``, ``MutableSet``), so it passes
+``isinstance`` checks against those ABCs and gains the full read-only API
+(``index``, ``count``, set operators, comparisons). It is still *not* a
+``list``/``dict``/``set`` instance; ``copy()``, :func:`copy.copy` and
+:func:`copy.deepcopy` return plain containers for code that needs one (e.g.
+``json.dumps``).
+
 Proxies are detected by the serializer via the ``__stash_proxy__`` marker (a
 duck-typed check that avoids a circular import), so assigning a proxy elsewhere
 stores its underlying value.
@@ -24,8 +32,26 @@ stores its underlying value.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+import copy
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+)
+from collections.abc import Set as AbstractSet
 from typing import Any
+
+
+def _plain(value: Any) -> Any:
+    """Return a proxy's underlying container, or ``value`` unchanged.
+
+    Builtin in-place operators (``set.__ior__`` and friends) only accept real
+    containers, so ``stash.a |= stash.b`` must unwrap the right-hand side.
+    """
+    return value._data if isinstance(value, _Proxy) else value
 
 
 def wrap(value: Any, save: Callable[[], None]) -> Any:
@@ -68,11 +94,23 @@ class _Proxy:
     def __repr__(self) -> str:
         return repr(self._data)
 
+    def copy(self) -> Any:
+        """Return a shallow, plain (unproxied, unsaved) copy of the container."""
+        return self._data.copy()
+
+    def __copy__(self) -> Any:
+        return self._data.copy()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        # Without this, deepcopy would clone the proxy along with its save
+        # callback: a "copy" that silently rewrites the original key.
+        return copy.deepcopy(self._data, memo)
+
     # Mutable, like the wrapped container.
     __hash__ = None  # type: ignore[assignment]
 
 
-class ListProxy(_Proxy):
+class ListProxy(_Proxy, MutableSequence[Any]):
     """A ``list`` view whose mutations are persisted."""
 
     __slots__ = ()
@@ -100,6 +138,26 @@ class ListProxy(_Proxy):
     def __add__(self, other: Any) -> list[Any]:
         combined: list[Any] = self._data + list(other)
         return combined
+
+    def __radd__(self, other: Any) -> list[Any]:
+        combined: list[Any] = list(other) + self._data
+        return combined
+
+    def __mul__(self, count: int) -> list[Any]:
+        repeated: list[Any] = self._data * count
+        return repeated
+
+    __rmul__ = __mul__
+
+    def index(self, value: Any, start: int = 0, stop: int | None = None) -> int:
+        # Delegated rather than inherited: the ABC version wraps every item.
+        stop = len(self._data) if stop is None else stop
+        position: int = self._data.index(_plain(value), start, stop)
+        return position
+
+    def count(self, value: Any) -> int:
+        occurrences: int = self._data.count(_plain(value))
+        return occurrences
 
     def __iadd__(self, other: Any) -> ListProxy:
         self._data.extend(other)
@@ -145,7 +203,7 @@ class ListProxy(_Proxy):
         self._save()
 
 
-class DictProxy(_Proxy):
+class DictProxy(_Proxy, MutableMapping[Any, Any]):
     """A ``dict`` view whose mutations are persisted."""
 
     __slots__ = ()
@@ -166,12 +224,6 @@ class DictProxy(_Proxy):
 
     def keys(self) -> Any:
         return self._data.keys()
-
-    def values(self) -> list[Any]:
-        return [self._wrap(value) for value in self._data.values()]
-
-    def items(self) -> list[tuple[Any, Any]]:
-        return [(key, self._wrap(value)) for key, value in self._data.items()]
 
     def get(self, key: Any, default: Any = None) -> Any:
         if key in self._data:
@@ -202,16 +254,66 @@ class DictProxy(_Proxy):
         self._data.update(*args, **kwargs)
         self._save()
 
+    def __or__(self, other: Any) -> dict[Any, Any]:
+        merged: dict[Any, Any] = self._data | _plain(other)
+        return merged
+
+    def __ror__(self, other: Any) -> dict[Any, Any]:
+        merged: dict[Any, Any] = _plain(other) | self._data
+        return merged
+
     def __ior__(self, other: Any) -> DictProxy:
         self._data.update(other)
         self._save()
         return self
 
 
-class SetProxy(_Proxy):
+class SetProxy(_Proxy, MutableSet[Any]):
     """A ``set`` view whose mutations are persisted."""
 
     __slots__ = ()
+
+    @classmethod
+    def _from_iterable(cls, iterable: Iterable[Any]) -> set[Any]:
+        # The Set ABC builds operator results (``|``, ``&``, ...) through this
+        # hook; the default would call our (data, save) constructor.
+        return set(iterable)
+
+    def union(self, *others: Iterable[Any]) -> set[Any]:
+        result: set[Any] = self._data.union(*others)
+        return result
+
+    def intersection(self, *others: Iterable[Any]) -> set[Any]:
+        result: set[Any] = self._data.intersection(*others)
+        return result
+
+    def difference(self, *others: Iterable[Any]) -> set[Any]:
+        result: set[Any] = self._data.difference(*others)
+        return result
+
+    def symmetric_difference(self, other: Iterable[Any]) -> set[Any]:
+        result: set[Any] = self._data.symmetric_difference(other)
+        return result
+
+    def issubset(self, other: Iterable[Any]) -> bool:
+        result: bool = self._data.issubset(other)
+        return result
+
+    def issuperset(self, other: Iterable[Any]) -> bool:
+        result: bool = self._data.issuperset(other)
+        return result
+
+    def intersection_update(self, *others: Iterable[Any]) -> None:
+        self._data.intersection_update(*others)
+        self._save()
+
+    def difference_update(self, *others: Iterable[Any]) -> None:
+        self._data.difference_update(*others)
+        self._save()
+
+    def symmetric_difference_update(self, other: Iterable[Any]) -> None:
+        self._data.symmetric_difference_update(other)
+        self._save()
 
     def __iter__(self) -> Iterator[Any]:
         return iter(self._data)
@@ -241,22 +343,24 @@ class SetProxy(_Proxy):
         self._data.update(*others)
         self._save()
 
-    def __ior__(self, other: Any) -> SetProxy:
-        self._data |= other
+    # The ignores mirror typeshed's MutableSet: in-place operators keep the
+    # element type, while ``|``/``^`` may widen it, which mypy flags.
+    def __ior__(self, other: AbstractSet[Any]) -> SetProxy:  # type: ignore[misc]
+        self._data |= _plain(other)
         self._save()
         return self
 
-    def __iand__(self, other: Any) -> SetProxy:
-        self._data &= other
+    def __iand__(self, other: AbstractSet[Any]) -> SetProxy:
+        self._data &= _plain(other)
         self._save()
         return self
 
-    def __isub__(self, other: Any) -> SetProxy:
-        self._data -= other
+    def __isub__(self, other: AbstractSet[Any]) -> SetProxy:
+        self._data -= _plain(other)
         self._save()
         return self
 
-    def __ixor__(self, other: Any) -> SetProxy:
-        self._data ^= other
+    def __ixor__(self, other: AbstractSet[Any]) -> SetProxy:  # type: ignore[misc]
+        self._data ^= _plain(other)
         self._save()
         return self
