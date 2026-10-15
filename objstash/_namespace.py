@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from ._codecs import decode, encode
+from ._exceptions import StashError
 from ._proxies import wrap
 from ._store import Store
 
@@ -42,6 +43,14 @@ def _check_key(key: str) -> str:
     if "" in key.split("."):
         raise ValueError(f"key {key!r} has an empty path segment")
     return key
+
+
+def _decode_at(key: str, row: tuple[str, str]) -> Any:
+    """Decode a stored row, naming ``key`` in the error if it is unreadable."""
+    try:
+        return decode(*row)
+    except StashError as exc:
+        raise StashError(f"cannot read key {key!r}: {exc}") from exc
 
 
 class _Node:
@@ -66,7 +75,7 @@ class _Node:
         """Return the value at ``key``, or a (possibly empty) child namespace."""
         row = self._store.get(key)
         if row is not None:
-            return self._wrap_value(key, decode(row[0], row[1]))
+            return self._wrap_value(key, _decode_at(key, row))
         return Namespace(self._store, key)
 
     def _wrap_value(self, key: str, value: Any) -> Any:
@@ -144,7 +153,7 @@ class _Node:
         full = self._key(_check_key(key))
         row = self._store.get(full)
         if row is not None:
-            return self._wrap_value(full, decode(row[0], row[1]))
+            return self._wrap_value(full, _decode_at(full, row))
         if self._store.has_prefix(full + "."):
             return Namespace(self._store, full)
         raise KeyError(key)
@@ -166,7 +175,7 @@ class _Node:
         full = self._key(_check_key(key))
         row = self._store.get(full)
         if row is not None:
-            return self._wrap_value(full, decode(row[0], row[1]))
+            return self._wrap_value(full, _decode_at(full, row))
         if self._store.has_prefix(full + "."):
             return Namespace(self._store, full)
         return default
@@ -176,7 +185,7 @@ class _Node:
         full = self._key(_check_key(key))
         row = self._store.get(full)
         if row is not None:
-            return self._wrap_value(full, decode(row[0], row[1]))
+            return self._wrap_value(full, _decode_at(full, row))
         if self._store.has_prefix(full + "."):
             return Namespace(self._store, full)
         self._assign(full, default)
@@ -207,18 +216,18 @@ class _Node:
         """Return this node's subtree as a plain nested dictionary (no proxies)."""
         start = len(self._scan)
         rows = [
-            (full[start:].split("."), codec, payload)
+            (full[start:].split("."), _decode_at(full, (codec, payload)))
             for full, codec, payload in self._store.items_with_prefix(self._scan)
         ]
         # Sorting by path segments (not by the raw key) yields the same order
         # as keys() at every level: "a" sorts before "a-b", but "a.x" does not.
         rows.sort(key=lambda row: row[0])
         result: dict[str, Any] = {}
-        for path, codec, payload in rows:
+        for path, value in rows:
             parent = result
             for segment in path[:-1]:
                 parent = parent.setdefault(segment, {})
-            parent[path[-1]] = decode(codec, payload)
+            parent[path[-1]] = value
         return result
 
     def __iter__(self) -> Iterator[str]:

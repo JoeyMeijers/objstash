@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from objstash import UnsupportedTypeError, register_type
+from objstash import Stash, StashError, UnsupportedTypeError, register_type
 from objstash._codecs import decode, encode
 
 
@@ -176,3 +176,25 @@ def test_codec_output_composes_with_structural_types() -> None:
     restored = roundtrip(Bag({1, 2, 3}))
     assert restored == Bag({1, 2, 3})
     assert isinstance(restored.items, set)
+
+
+# -- corrupt rows --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{not json",  # invalid JSON
+        '{"__stash__": "tuple"}',  # tagged object missing its items
+        '{"__stash__": "datetime", "data": "not a date"}',  # codec rejects data
+    ],
+)
+def test_corrupt_row_raises_stash_error_naming_the_key(payload: str) -> None:
+    stash = Stash(":memory:")
+    stash._store.put("cfg.broken", "json", payload)
+    with pytest.raises(StashError, match="cannot read key 'cfg.broken'") as info:
+        stash.cfg.broken  # noqa: B018 - the read itself is under test
+    assert info.value.__cause__ is not None
+    with pytest.raises(StashError, match="cannot read key 'cfg.broken'"):
+        stash.to_dict()
+    stash.close()

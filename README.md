@@ -54,7 +54,7 @@ uv run pytest    # run the tests
 from datetime import datetime
 from objstash import Stash
 
-stash = Stash("app.db")
+stash = Stash("app.db")  # a str or pathlib.Path
 
 # Scalars, lists, dicts, and many stdlib types persist on assignment.
 stash.theme = "dark"
@@ -259,6 +259,21 @@ Register the type once at import time, before reading values of that type back.
 By default Stash never uses `pickle`, so the database is safe to load and
 human-inspectable (`sqlite3 app.db 'select * from stash'`) — that guarantee
 holds for every type except ones you explicitly opt into `pickle` as above.
+
+### Errors
+
+Every error Stash raises derives from `StashError`, so one `except StashError`
+covers the library:
+
+- `UnsupportedTypeError` (also a `TypeError`) — a value has no registered codec.
+- `StorageError` — the database could not be opened, read, or written (missing
+  directory, not a database file, a locked database that never freed up), or
+  the stash was used after `close()`. The original `sqlite3` error is chained
+  as `__cause__`.
+- A stored value that cannot be decoded (a corrupted row, or one written with a
+  codec that is no longer registered) raises `StashError` naming the key.
+
+Missing keys raise the usual `KeyError` with item access (see above).
 
 ## Examples
 

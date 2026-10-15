@@ -18,3 +18,12 @@ class UnsupportedTypeError(StashError, TypeError):
     Subclasses :class:`TypeError` as well so that existing ``except TypeError``
     handlers around serialization keep working.
     """
+
+
+class StorageError(StashError):
+    """Raised when the underlying database cannot be opened, read, or written.
+
+    Wraps the original :class:`sqlite3.Error` (available as ``__cause__``) so
+    callers do not need to know that SQLite is the backend. Also raised when a
+    closed :class:`~objstash.Stash` is used.
+    """

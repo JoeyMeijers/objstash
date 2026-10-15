@@ -13,9 +13,16 @@ are transparently saved; read them back in a later process.
 from __future__ import annotations
 
 from ._codecs import register_type
-from ._exceptions import StashError, UnsupportedTypeError
+from ._exceptions import StashError, StorageError, UnsupportedTypeError
 from ._namespace import Namespace
 from ._stash import Stash
 
-__all__ = ["Stash", "Namespace", "register_type", "StashError", "UnsupportedTypeError"]
+__all__ = [
+    "Stash",
+    "Namespace",
+    "register_type",
+    "StashError",
+    "StorageError",
+    "UnsupportedTypeError",
+]
 __version__ = "0.2.1"

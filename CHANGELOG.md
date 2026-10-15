@@ -6,7 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `StorageError` (a `StashError`) for failures of the underlying database.
+- `Stash(path)` accepts any `os.PathLike`, such as `pathlib.Path`, in its type
+  signature (it already worked at runtime).
+
 ### Changed
+
+- **Breaking:** database failures now raise `StorageError` instead of raw
+  `sqlite3` exceptions. Code catching `sqlite3.Error` should catch
+  `StorageError` (or `StashError`); the original error is chained as
+  `__cause__`. Using a stash after `close()` raises `StorageError`.
+- **Breaking:** a stored value that cannot be decoded raises `StashError` naming
+  the key, instead of a raw `json.JSONDecodeError`, `KeyError`, or `ValueError`.
 
 - `to_dict()` (and therefore `repr()` of a namespace) reads the whole subtree
   in one query instead of one query per child.

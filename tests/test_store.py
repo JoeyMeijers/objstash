@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from pathlib import Path
 
 import pytest
 
-from objstash import Stash
+from objstash import Stash, StashError, StorageError
 from objstash._store import Store, _prefix_upper_bound
 
 
@@ -117,3 +118,51 @@ def test_prefix_query_uses_primary_key_index() -> None:
     ).fetchall()
     assert any("SEARCH" in str(row[-1]) for row in plan)
     store.close()
+
+
+# -- error translation ---------------------------------------------------------
+
+
+def test_open_in_missing_directory_raises_storage_error(tmp_path: Path) -> None:
+    target = tmp_path / "no-such-dir" / "app.db"
+    with pytest.raises(StorageError, match="cannot open stash") as info:
+        Stash(target)
+    assert str(target) in str(info.value)
+    assert isinstance(info.value.__cause__, sqlite3.Error)
+
+
+def test_open_non_database_file_raises_storage_error(tmp_path: Path) -> None:
+    target = tmp_path / "not-a-db.db"
+    target.write_bytes(b"this is plainly not an SQLite database file" * 10)
+    with pytest.raises(StorageError, match="not a database"):
+        Stash(target)
+
+
+def test_accepts_pathlike(tmp_path: Path) -> None:
+    with Stash(tmp_path / "pathlike.db") as stash:
+        stash.x = 1
+    with Stash(tmp_path / "pathlike.db") as stash:
+        assert stash.x == 1
+
+
+def test_use_after_close_raises_storage_error() -> None:
+    stash = Stash(":memory:")
+    stash.close()
+    stash.close()  # closing twice is harmless
+    with pytest.raises(StorageError, match="is closed"):
+        stash.x = 1
+    with pytest.raises(StorageError, match="is closed"):
+        stash.keys()
+
+
+def test_database_errors_are_wrapped() -> None:
+    store = Store(":memory:")
+    store._conn.execute("DROP TABLE stash")
+    with pytest.raises(StorageError, match="no such table") as info:
+        store.get("k")
+    assert isinstance(info.value.__cause__, sqlite3.OperationalError)
+    store.close()
+
+
+def test_storage_error_is_a_stash_error() -> None:
+    assert issubclass(StorageError, StashError)

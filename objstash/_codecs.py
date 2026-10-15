@@ -190,7 +190,12 @@ def decode(codec: str, payload: str) -> Any:
     """Reconstruct a value previously produced by :func:`encode`."""
     if codec != "json":
         raise StashError(f"unknown storage codec {codec!r}")
-    return _from_jsonable(json.loads(payload))
+    try:
+        return _from_jsonable(json.loads(payload))
+    except (ValueError, TypeError, KeyError) as exc:
+        # Invalid JSON, a malformed tagged object, or a codec rejecting its data:
+        # the row was corrupted or written by an incompatible codec.
+        raise StashError(f"stored value is corrupt or unreadable: {exc!r}") from exc
 
 
 def _register_builtins() -> None:

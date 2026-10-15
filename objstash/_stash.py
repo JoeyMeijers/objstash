@@ -20,6 +20,7 @@ method name or are not valid identifiers.
 
 from __future__ import annotations
 
+import os
 from contextlib import AbstractContextManager
 
 from ._namespace import _Node
@@ -39,13 +40,17 @@ class Stash(_Node):
         {'width': 1200}
     """
 
-    def __init__(self, path: str = "stash.db") -> None:
+    def __init__(self, path: str | os.PathLike[str] = "stash.db") -> None:
         """Open (creating if needed) the stash at ``path``.
 
         Args:
-            path: Database file path. Defaults to ``stash.db`` in the current
-                directory; use an explicit path for anything beyond quick
-                scripts. ``":memory:"`` creates an ephemeral, in-process stash.
+            path: Database file path (``str`` or ``pathlib.Path``). Defaults to
+                ``stash.db`` in the current directory; use an explicit path for
+                anything beyond quick scripts. ``":memory:"`` creates an
+                ephemeral, in-process stash.
+
+        Raises:
+            StorageError: If the file cannot be opened or is not a database.
         """
         object.__setattr__(self, "_store", Store(path))
         object.__setattr__(self, "_prefix", "")
