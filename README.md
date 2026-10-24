@@ -221,6 +221,15 @@ dataclass would read back as a dict. Register every dataclass you nest.
 Unlike stored lists and dicts, a dataclass is read back as a plain copy: reassign it
 (`stash.origin = replace(stash.origin, x=5)`) rather than mutating its fields.
 
+Registered dataclasses work anywhere a value can go, including lists and dicts:
+
+```python
+stash.points = [Point(1, 2), Point(3, 4)]
+stash.points.append(Point(5, 6))   # persists: the list is a proxy
+stash.points[0] = Point(9, 2)      # persists: replaces the item
+stash.points[0].x = 9              # NOT persisted: the Point is a plain copy
+```
+
 **Pydantic** models:
 
 ```python

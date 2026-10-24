@@ -262,6 +262,36 @@ def test_register_dataclass_persists_through_stash() -> None:
     stash.close()
 
 
+def test_register_dataclass_list_of_dataclasses_persists_list_mutations() -> None:
+    @dataclass
+    class Item:
+        name: str
+
+    register_dataclass(Item, "test-dc-item")
+    stash = Stash(":memory:")
+    stash.items = [Item("a")]
+    stash.items.append(Item("b"))
+    stash.items[0] = Item("z")
+    assert stash.items == [Item("z"), Item("b")]
+    assert all(type(item) is Item for item in stash.items)
+    stash.close()
+
+
+def test_register_dataclass_field_mutation_inside_list_is_not_persisted() -> None:
+    # Dataclasses are plain copies, not proxies: editing a field in place does
+    # not write back. Pinned so a future change to this is deliberate.
+    @dataclass
+    class Counter:
+        value: int
+
+    register_dataclass(Counter, "test-dc-counter")
+    stash = Stash(":memory:")
+    stash.counters = [Counter(1)]
+    stash.counters[0].value = 99
+    assert stash.counters[0] == Counter(1)
+    stash.close()
+
+
 @pytest.mark.parametrize("not_a_dataclass_type", [int, object()])
 def test_register_dataclass_rejects_non_dataclass_types(not_a_dataclass_type: Any) -> None:
     with pytest.raises(TypeError, match="dataclass"):
