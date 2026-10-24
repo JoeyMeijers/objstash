@@ -202,18 +202,24 @@ explicitly, in one line, and stay in full control. There is no dependency on
 **Dataclasses** (standard library):
 
 ```python
-from dataclasses import dataclass, asdict
-from objstash import register_type
+from dataclasses import dataclass
+from objstash import register_dataclass
 
 @dataclass
 class Point:
     x: int
     y: int
 
-register_type(Point, "point", asdict, lambda d: Point(**d))
+register_dataclass(Point, "point")
 
 stash.origin = Point(1, 2)     # persists; reads back as a Point
 ```
+
+Use `register_dataclass` rather than `register_type(cls, tag, asdict, ...)`:
+`asdict` turns nested dataclasses into plain dicts, so a `Point` inside another
+dataclass would read back as a dict. Register every dataclass you nest.
+Unlike stored lists and dicts, a dataclass is read back as a plain copy: reassign it
+(`stash.origin = replace(stash.origin, x=5)`) rather than mutating its fields.
 
 **Pydantic** models:
 

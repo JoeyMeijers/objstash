@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `register_dataclass(cls, tag)` registers a dataclass in one line. Unlike the
+  previously documented `register_type(cls, tag, asdict, ...)` recipe, nested
+  dataclasses keep their type and `field(init=False)` fields are supported.
+
 ## [0.3.0] - 2026-10-15
 
 ### Added

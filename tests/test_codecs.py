@@ -5,12 +5,13 @@ from __future__ import annotations
 import datetime
 import math
 import uuid
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
 import pytest
 
-from objstash import Stash, StashError, UnsupportedTypeError, register_type
+from objstash import Stash, StashError, UnsupportedTypeError, register_dataclass, register_type
 from objstash._codecs import decode, encode
 
 
@@ -176,6 +177,104 @@ def test_codec_output_composes_with_structural_types() -> None:
     restored = roundtrip(Bag({1, 2, 3}))
     assert restored == Bag({1, 2, 3})
     assert isinstance(restored.items, set)
+
+
+# -- register_dataclass --------------------------------------------------------
+
+
+def test_register_dataclass_roundtrip() -> None:
+    @dataclass
+    class Point:
+        x: int
+        y: int
+
+    register_dataclass(Point, "test-dc-point")
+    restored = roundtrip(Point(1, 2))
+    assert restored == Point(1, 2)
+    assert type(restored) is Point
+
+
+def test_register_dataclass_keeps_nested_dataclass_types() -> None:
+    # asdict() would flatten the nested Vertex into a dict before the codec
+    # recursion sees it; register_dataclass must preserve it.
+    @dataclass
+    class Vertex:
+        x: int
+
+    @dataclass
+    class Edge:
+        start: Vertex
+        end: Vertex
+        when: datetime.datetime
+
+    register_dataclass(Vertex, "test-dc-vertex")
+    register_dataclass(Edge, "test-dc-edge")
+    original = Edge(Vertex(1), Vertex(2), datetime.datetime(2026, 10, 24, 12, 0))
+    restored = roundtrip(original)
+    assert restored == original
+    assert type(restored.start) is Vertex
+
+
+def test_register_dataclass_keeps_structural_field_types() -> None:
+    @dataclass
+    class Shape:
+        corners: tuple[int, ...]
+        tags: set[str]
+
+    register_dataclass(Shape, "test-dc-shape")
+    restored = roundtrip(Shape((1, 2), {"a"}))
+    assert restored == Shape((1, 2), {"a"})
+    assert isinstance(restored.corners, tuple)
+
+
+def test_register_dataclass_skips_init_false_fields() -> None:
+    @dataclass
+    class Box:
+        width: int
+        area: int = field(init=False)
+
+        def __post_init__(self) -> None:
+            self.area = self.width * self.width
+
+    register_dataclass(Box, "test-dc-box")
+    restored = roundtrip(Box(3))
+    assert restored.area == 9
+
+
+def test_register_dataclass_supports_frozen() -> None:
+    @dataclass(frozen=True)
+    class Frozen:
+        value: str
+
+    register_dataclass(Frozen, "test-dc-frozen")
+    assert roundtrip(Frozen("v")) == Frozen("v")
+
+
+def test_register_dataclass_persists_through_stash() -> None:
+    @dataclass
+    class Config:
+        name: str
+
+    register_dataclass(Config, "test-dc-config")
+    stash = Stash(":memory:")
+    stash.cfg = Config("prod")
+    assert stash.cfg == Config("prod")
+    stash.close()
+
+
+@pytest.mark.parametrize("not_a_dataclass_type", [int, object()])
+def test_register_dataclass_rejects_non_dataclass_types(not_a_dataclass_type: Any) -> None:
+    with pytest.raises(TypeError, match="dataclass"):
+        register_dataclass(not_a_dataclass_type, "test-dc-bad")
+
+
+def test_register_dataclass_rejects_dataclass_instance() -> None:
+    @dataclass
+    class Point:
+        x: int
+
+    with pytest.raises(TypeError, match="dataclass"):
+        register_dataclass(Point(1), "test-dc-instance")  # type: ignore[arg-type]
 
 
 # -- corrupt rows --------------------------------------------------------------

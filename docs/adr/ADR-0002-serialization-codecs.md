@@ -32,6 +32,17 @@ pickle.**
   contain other registered or structural types (e.g. a dataclass with a
   `datetime` field). Built-in codecs return primitives, for which this is a
   no-op. Decode mirrors this, reconstructing nested types before the codec runs.
+- `register_dataclass(cls, tag)` registers a dataclass by its `__init__` fields.
+  Each field value is passed through the serializer unchanged (not via
+  `dataclasses.asdict`, which flattens nested dataclasses into dicts), so nested
+  registered types keep their type. `init=False` fields are not stored; they are
+  recomputed by `__init__`/`__post_init__` on read. The tag stays explicit
+  rather than defaulting to the class name, so renaming or moving a class never
+  breaks stored data.
+- Dataclasses are *not* stored automatically. Decoding an unregistered one would
+  mean resolving a class from a name stored in the database, which lets
+  whoever can write the file choose what gets imported and constructed on
+  read — the pickle trade-off in a narrower form.
 - Unknown types raise `UnsupportedTypeError` instead of silently falling back to
   an unsafe encoding.
 - The reserved tag key (`__stash__`) is escaped: a plain dict that happens to
@@ -68,7 +79,4 @@ pickle.**
 
 ## Future work
 
-- A `register_dataclass(cls)` convenience wrapper over `register_type`. Dataclass
-  and pydantic models are already supported today via explicit `register_type`
-  (see the README); this would only remove the one-line boilerplate.
 - Optional opt-in pickle codec behind a per-stash flag.

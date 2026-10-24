@@ -24,7 +24,7 @@ import decimal
 import json
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from ._exceptions import StashError, UnsupportedTypeError
@@ -84,6 +84,38 @@ def register_type(
     codec = _TypeCodec(tag=tag, type=cls, encode=encode, decode=decode)
     _BY_TYPE[cls] = codec
     _BY_TAG[tag] = codec
+
+
+def register_dataclass(cls: type, tag: str) -> None:
+    """Register a codec for a dataclass, stored as its ``__init__`` fields.
+
+    Prefer this over ``register_type(cls, tag, asdict, ...)``: ``asdict``
+    flattens nested dataclasses into plain dicts, so they would read back as
+    dicts. Here each field value is handed to the serializer as-is, so nested
+    registered types (including other dataclasses) keep their type. Fields
+    declared with ``init=False`` are not stored; ``__init__`` and
+    ``__post_init__`` recompute them on read.
+
+    Args:
+        cls: The dataclass type (not an instance) to handle.
+        tag: A stable, unique identifier stored in the database; see
+            :func:`register_type`.
+
+    Raises:
+        TypeError: If ``cls`` is not a dataclass type.
+        ValueError: If ``tag`` is invalid; see :func:`register_type`.
+    """
+    if not (isinstance(cls, type) and is_dataclass(cls)):
+        raise TypeError(f"register_dataclass expects a dataclass type, got {cls!r}")
+    init_names = [f.name for f in fields(cls) if f.init]
+
+    def encode(obj: Any) -> dict[str, Any]:
+        return {name: getattr(obj, name) for name in init_names}
+
+    def decode(data: dict[str, Any]) -> Any:
+        return cls(**data)
+
+    register_type(cls, tag, encode, decode)
 
 
 def _lookup_codec(value_type: type) -> _TypeCodec | None:
