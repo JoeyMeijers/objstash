@@ -311,7 +311,7 @@ uv run python examples/resumable_job.py
 
 ## Status
 
-Early (0.3, alpha). Implemented today: top-level keys, nested namespaces
+Early (0.4, alpha). Implemented today: top-level keys, nested namespaces
 (`stash.settings.theme`), transparent mutation persistence
 (`stash.tags.append(...)`), atomic `batch()` writes, and the type registry — all
 with automatic persistence. See [docs/adr/](docs/adr/) for design decisions.

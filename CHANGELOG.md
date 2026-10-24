@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-10-24
+
 ### Added
 
 - `register_dataclass(cls, tag)` registers a dataclass in one line. Unlike the
@@ -110,7 +112,8 @@ Initial release.
   [ADR-0001](docs/adr/ADR-0001-storage-schema.md).
 - Fully type-hinted (`py.typed`), with zero runtime dependencies.
 
-[Unreleased]: https://github.com/JoeyMeijers/objstash/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/JoeyMeijers/objstash/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/JoeyMeijers/objstash/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/JoeyMeijers/objstash/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/JoeyMeijers/objstash/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/JoeyMeijers/objstash/compare/v0.1.0...v0.2.0

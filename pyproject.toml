@@ -1,6 +1,6 @@
 [project]
 name = "objstash"
-version = "0.3.0"
+version = "0.4.0"
 description = "A persistent namespace backed by SQLite. Use Python objects, forget databases."
 readme = "README.md"
 requires-python = ">=3.10"
