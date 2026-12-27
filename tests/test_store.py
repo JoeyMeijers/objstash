@@ -131,7 +131,7 @@ def test_open_in_missing_directory_raises_storage_error(tmp_path: Path) -> None:
     target = tmp_path / "no-such-dir" / "app.db"
     with pytest.raises(StorageError, match="cannot open stash") as info:
         Stash(target)
-    assert str(target) in str(info.value)
+    assert repr(str(target)) in str(info.value)  # the message quotes the path with !r
     assert isinstance(info.value.__cause__, sqlite3.Error)
 
 
