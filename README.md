@@ -71,9 +71,14 @@ stash.setdefault("counter", 0)      # 0 (and stores it)
 list(stash.keys())                  # ['last_login', 'recent', 'theme']
 
 # Item access is the escape hatch for keys that aren't valid identifiers
-# or that collide with a method name (get, keys, setdefault, to_dict, close).
+# or that collide with a method name (get, keys, setdefault, clear, to_dict,
+# batch, checkpoint, close). Assigning such a name as an attribute raises.
 stash["get"] = 5                    # stored under "get"; read via stash["get"]
+stash.get = 5                       # AttributeError: use item access
 ```
+
+Names starting with `_` are ordinary in-memory attributes and are never stored
+(`stash._cache = {}` is handy in subclasses); use `stash["_name"]` to store one.
 
 ### Nested namespaces
 
@@ -98,7 +103,8 @@ Reading and existence semantics:
 # attribute returns an empty (falsy) namespace rather than raising:
 bool(stash.does_not_exist)          # False
 
-# Use `in` for an exact existence check (hasattr is always true here):
+# Use `in` for an exact existence check (hasattr is always true here, and
+# getattr(stash, "missing", 42) returns an empty namespace, not 42):
 "settings" in stash                 # True only if a value/subtree exists
 
 # Item access is strict and supports dotted paths:
@@ -129,12 +135,47 @@ Proxies behave like the underlying container (`==`, iteration, `len`, `in`,
 slicing, `index`/`count`, set operators, dict views) and are registered as
 `collections.abc.MutableSequence`, `MutableMapping`, and `MutableSet`. They are
 not `list`/`dict`/`set` instances, though: when you need a plain container (for
-`json.dumps`, say), take a copy — `.copy()`, `copy.copy()`, and
-`copy.deepcopy()` all return plain, detached containers. Two more caveats: a stored **dict value** uses item access
-(`stash.config["lang"]`) while a **namespace** uses attribute access
-(`stash.settings.lang`); and each mutation rewrites the entire top-level value,
-so very hot loops are better wrapped in `batch()` (below). Reads are
-point-in-time snapshots — last write wins.
+`json.dumps`, say), take a copy. `.copy()`, `copy.copy()`, `copy.deepcopy()`,
+slices, `+` and `|` all return plain, detached (deep) copies. Values you put
+*into* a proxy are copied too, so changing your object afterwards does not
+change what is stored.
+
+A stored **dict value** uses item access (`stash.config["lang"]`), while a
+**namespace** uses attribute access (`stash.settings.lang`).
+
+**Snapshots and conflicts.** A read is a point-in-time snapshot. Saving a
+mutation only succeeds if the stored value is still the one you read. If the
+key was deleted, replaced, or changed by another read (in this process or
+another one) in the meantime, the mutation raises `ConflictError` instead of
+overwriting that change:
+
+```python
+tags = stash.tags
+stash.tags = ["new"]
+tags.append("x")            # ConflictError: re-read stash.tags and try again
+```
+
+The same applies after a `batch()` that rolled back: a proxy mutated inside it
+raises on its next save. Mutate a key through a single read: two separate reads
+of the same key are two snapshots, and only the first one to save succeeds. When several processes mutate the same value, do the
+read-modify-write inside `batch()` (it holds the write lock, so it cannot
+conflict), or catch `ConflictError`, re-read, and retry:
+
+```python
+with stash.batch():
+    stash.seen.add(item)
+```
+
+**Performance.** Each mutation re-encodes the whole top-level value. Inside a
+`batch()`, mutations through a proxy you hold are saved once when the batch
+ends, so a hot loop should hold the proxy:
+
+```python
+with stash.batch():
+    log = stash.log
+    for event in events:
+        log.append(event)   # encoded and written once, at the end
+```
 
 ### Batching writes
 
@@ -152,10 +193,15 @@ with stash.batch():
     stash.ledger.append({"delta": -100})   # both land together, or neither
 ```
 
-Batches are reentrant (nested ones join the outer transaction). The block holds
-the database write lock from start to finish, so concurrent writers — other
-threads or other processes — wait, and a read-modify-write such as
+Batches nest. A nested batch is a savepoint: if an exception leaves it, only
+that inner block is rolled back (and the exception propagates as usual, so if
+nothing catches it the outer batch rolls back too). The block holds the
+database write lock from start to finish, so concurrent writers (other threads
+or other processes) wait, and a read-modify-write such as
 `stash.counter += 1` inside a batch is atomic. Keep batches short.
+
+With asyncio, never `await` inside a batch: the batch belongs to the task that
+opened it, and a write from another task while it is open raises `StashError`.
 
 ### Deleting and clearing
 
@@ -177,8 +223,20 @@ when you want a missing key to be an error.
 JSON-native types plus a registry of common stdlib types, round-tripped
 losslessly (including tuples vs lists and non-string dict keys):
 
-`None`, `bool`, `int`, `float`, `str`, `list`, `tuple`, `dict`, `set`,
-`datetime`, `date`, `time`, `Decimal`, `UUID`, `bytes`.
+`None`, `bool`, `int`, `float` (including `nan`/`inf`), `str`, `list`, `tuple`,
+`dict`, `set`, `frozenset`, `datetime`, `date`, `time`, `timedelta`, `Decimal`,
+`UUID`, `bytes`, `bytearray`, `complex`, `pathlib.Path`.
+
+Every row is strict JSON, so SQLite's JSON functions work on it
+(`select json_extract(value, '$.theme') from stash`).
+
+Subclasses of these builtins (an `IntEnum`, a `namedtuple`, an `OrderedDict`)
+are stored as their base type and read back as a plain `int`, `tuple` or
+`dict`, unless you register a codec for them:
+
+```python
+register_type(Color, "color", lambda c: c.name, lambda name: Color[name])
+```
 
 Unknown types raise `UnsupportedTypeError`. Register your own:
 
@@ -286,9 +344,14 @@ covers the library:
 
 - `UnsupportedTypeError` (also a `TypeError`) — a value has no registered codec.
 - `StorageError` — the database could not be opened, read, or written (missing
-  directory, not a database file, a locked database that never freed up), or
-  the stash was used after `close()`. The original `sqlite3` error is chained
-  as `__cause__`.
+  directory, not a database file, a locked database that never freed up), the
+  stash was used after `close()`, or it was used in a child process after
+  `fork()`. The original `sqlite3` error is chained as `__cause__`.
+- `ConflictError` — a mutated list/dict/set changed in storage since it was
+  read (see *Snapshots and conflicts*). Re-read it and try again.
+- A value that cannot be stored for another reason (a failing codec, an int too
+  large to write as text, nesting too deep, a string with a lone surrogate)
+  raises `StashError`.
 - A stored value that cannot be decoded (a corrupted row, or one written with a
   codec that is no longer registered) raises `StashError` naming the key.
 
@@ -311,7 +374,7 @@ uv run python examples/resumable_job.py
 
 ## Status
 
-Early (0.4, alpha). Implemented today: top-level keys, nested namespaces
+Early (alpha). Implemented today: top-level keys, nested namespaces
 (`stash.settings.theme`), transparent mutation persistence
 (`stash.tags.append(...)`), atomic `batch()` writes, and the type registry — all
 with automatic persistence. See [docs/adr/](docs/adr/) for design decisions.
@@ -320,8 +383,19 @@ with automatic persistence. See [docs/adr/](docs/adr/) for design decisions.
 
 The database runs in WAL mode with autocommit: every assignment is committed
 immediately and is durable across process crashes. Multiple processes may share
-a file (many readers, one writer, last-write-wins). See
-[ADR-0001](docs/adr/ADR-0001-storage-schema.md) for details.
+a file (many readers, one writer). Assignments are last-write-wins; mutations
+of stored containers raise `ConflictError` instead of losing a concurrent
+update (see *Snapshots and conflicts*). A writer waits up to 5 seconds for
+another one's lock before raising `StorageError`; change that with
+`Stash("app.db", timeout=30)`. See
+[ADR-0001](docs/adr/ADR-0001-storage-schema.md) and
+[ADR-0008](docs/adr/ADR-0008-optimistic-proxy-saves.md) for details.
+
+Open a `Stash` in each process that uses it: a stash opened before `fork()`
+(including a fork-based `multiprocessing` pool) refuses to work in the child.
+A stash is closed when it is garbage collected, but closing it explicitly
+(`stash.close()`, or `with Stash("app.db") as stash:`) releases the file
+promptly.
 
 WAL keeps two sidecar files next to the database (`-wal`, `-shm`) while it is in
 use — this is normal SQLite behaviour, not a leak. They are reused between runs

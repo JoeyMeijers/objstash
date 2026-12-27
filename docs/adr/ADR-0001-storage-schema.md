@@ -45,13 +45,19 @@ commits immediately, satisfying the "no explicit save" promise.
 
 **Concurrency:** WAL allows many concurrent readers with a single writer. Reads
 are read-through (every access queries SQLite) so processes observe each other's
-writes without cache-invalidation logic; the conflict policy is last-write-wins.
+writes without cache-invalidation logic; the conflict policy for assignments is
+last-write-wins. (Amended in 0.5.0: mutation-proxy saves are compare-and-swap
+instead and raise `ConflictError` on a stale snapshot; see ADR-0008.)
 An assignment that touches several rows (replacing a namespace, or clearing an
 ancestor scalar) runs in one transaction, and the value is encoded before any
 row is deleted, so a failed or concurrent assignment never leaves a path
 half-replaced.
-A process-wide `threading.Lock` guards the shared connection
-(`check_same_thread=False`) for thread safety.
+A process-wide `threading.RLock` (reentrant since ADR-0005) guards the shared
+connection (`check_same_thread=False`) for thread safety. The connection is
+bound to the process that opened it: using it after `fork()` raises
+`StorageError` (SQLite forbids sharing a connection across fork), and it is
+closed by a finalizer when the `Stash` is garbage collected. The busy timeout
+(default 5 s) is configurable with `Stash(path, timeout=...)`.
 
 ## Consequences
 
@@ -67,8 +73,8 @@ A process-wide `threading.Lock` guards the shared connection
 - `synchronous=NORMAL` can lose the most recent commit(s) on OS/power loss
   (not on process crash). Acceptable for local app state; revisit if Stash is
   ever used for data that must survive power failure.
-- Read-through reads hit SQLite on every access. Fine for local files; a future
-  `batch()` context will cache within a transaction for hot loops.
+- Read-through reads hit SQLite on every access. Fine for local files. Inside
+  `batch()`, proxy saves are deferred and coalesced (ADR-0008).
 - A single locked connection serializes operations within a process. Adequate
   for the target use case (local app/script state), not high-throughput servers.
 

@@ -26,10 +26,17 @@ detail, and `StashError` catches everything the library raises
   raise `StorageError("... is closed")` instead of relying on SQLite's
   `ProgrammingError`. Closing twice stays harmless.
 - **Unreadable rows raise `StashError` naming the key.** `decode` converts
-  `ValueError`/`TypeError`/`KeyError` from parsing or from a codec into
-  `StashError`; the namespace layer adds the key. Only those three types are
-  converted: they are what malformed data produces, while anything else from a
-  user codec is a bug in that codec and propagates unchanged.
+  `ValueError`/`TypeError`/`KeyError` from parsing into `StashError`; the
+  namespace layer adds the key. (Amended in 0.5.0: an exception from a
+  registered codec's `encode` or `decode` is mapped into the hierarchy, naming
+  the codec tag, with the original as `__cause__`. A `TypeError` becomes
+  `UnsupportedTypeError`, which keeps `except TypeError` working. A
+  `StashError` passes through unchanged. Anything else becomes `StashError`. Before, an `AttributeError` from
+  a codec escaped the "everything is a `StashError`" contract. Values too deep
+  to encode or decode (`RecursionError`), ints too large to convert to text, and
+  strings with lone surrogates also raise `StashError`.)
+- **Conflicts raise `ConflictError`** (added in 0.5.0, ADR-0008): a mutation
+  proxy whose stored value changed since it was read.
 - **User code is never wrapped.** Exceptions raised inside a `batch()` block
   pass through untouched (the transaction still rolls back).
 
