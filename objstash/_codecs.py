@@ -12,6 +12,15 @@ coerces non-string dict keys to strings. We walk the value tree ourselves so the
 round-trip is lossless and explicit, which matters more than raw speed here
 (correctness > performance).
 
+Non-finite floats (``nan``, ``inf``) are tagged too, so every payload is strict
+JSON that SQLite's JSON functions and other tools accept.
+
+Subclasses of the builtin types (``IntEnum``, ``namedtuple``, ``OrderedDict``,
+``str`` subclasses...) use a codec registered for them when there is one;
+otherwise they are stored as their builtin base type and read back as it.
+Reconstructing them by class name would mean importing classes on read, which
+is what makes ``pickle`` unsafe (ADR-0002).
+
 This module never imports ``pickle``. Unknown types raise
 :class:`UnsupportedTypeError` rather than falling back to insecure serialization.
 """
@@ -22,6 +31,8 @@ import base64
 import datetime
 import decimal
 import json
+import math
+import pathlib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
@@ -34,7 +45,16 @@ _TAG = "__stash__"
 
 #: Tags reserved for structural types handled directly by the walkers. Custom
 #: codecs may not reuse these.
-_STRUCTURAL_TAGS = frozenset({"tuple", "set", "map"})
+#: Non-finite floats use a namespaced tag: "float" is a plausible user tag.
+_FLOAT_TAG = "objstash:float"
+
+_STRUCTURAL_TAGS = frozenset({"tuple", "set", "map", _FLOAT_TAG})
+
+#: Exact types the walker handles natively. Subclasses of these first look for a
+#: registered codec (so ``register_type(MyIntEnum, ...)`` takes effect).
+_NATIVE_TYPES = frozenset({type(None), bool, int, float, str, list, tuple, set, dict})
+
+_CONTAINERS = (list, tuple, set, dict)
 
 
 @dataclass(frozen=True)
@@ -54,6 +74,11 @@ class _TypeCodec:
 _BY_TYPE: dict[type, _TypeCodec] = {}
 _BY_TAG: dict[str, _TypeCodec] = {}
 
+#: Tags of the codecs objstash registers itself. A user codec may take one of
+#: these over, so that an application which registered, say, its own
+#: ``"path"`` codec before objstash had one keeps reading its data.
+_BUILTIN_TAGS: set[str] = set()
+
 
 def register_type(
     cls: type,
@@ -70,9 +95,13 @@ def register_type(
         encode: Callable turning an instance into a JSON-native value.
         decode: Callable turning that value back into an instance.
 
+    A tag used by one of objstash's own codecs (``"path"``, ``"timedelta"``...)
+    may be taken over: the built-in codec for that tag is then removed, and its
+    type is unsupported unless registered again under another tag.
+
     Raises:
-        ValueError: If ``tag`` is empty, structural, or already registered to a
-            different type.
+        ValueError: If ``tag`` is empty, structural, or already registered by
+            you to a different type.
     """
     if not tag:
         raise ValueError("codec tag must be non-empty")
@@ -80,7 +109,11 @@ def register_type(
         raise ValueError(f"codec tag {tag!r} is reserved")
     existing = _BY_TAG.get(tag)
     if existing is not None and existing.type is not cls:
-        raise ValueError(f"codec tag {tag!r} is already registered for {existing.type!r}")
+        if tag not in _BUILTIN_TAGS:
+            raise ValueError(f"codec tag {tag!r} is already registered for {existing.type!r}")
+        if _BY_TYPE.get(existing.type) is existing:
+            del _BY_TYPE[existing.type]
+    _BUILTIN_TAGS.discard(tag)
     codec = _TypeCodec(tag=tag, type=cls, encode=encode, decode=decode)
     _BY_TYPE[cls] = codec
     _BY_TAG[tag] = codec
@@ -144,10 +177,18 @@ def _to_jsonable(obj: Any, ancestors: frozenset[int]) -> Any:
     if getattr(obj, "__stash_proxy__", False):
         return _to_jsonable(obj._data, ancestors)
 
+    if type(obj) not in _NATIVE_TYPES:
+        codec = _lookup_codec(type(obj))
+        if codec is not None:
+            return _encode_with(codec, obj, ancestors)
+
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return {_TAG: _FLOAT_TAG, "data": repr(float(obj))}  # "nan", "inf", "-inf"
+
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
 
-    if isinstance(obj, (list, tuple, set, dict)):
+    if isinstance(obj, _CONTAINERS):
         if id(obj) in ancestors:
             raise StashError("cannot serialize a circular reference")
         ancestors = ancestors | {id(obj)}
@@ -162,7 +203,9 @@ def _to_jsonable(obj: Any, ancestors: frozenset[int]) -> Any:
         # Plain string-keyed dicts map straight to JSON objects, unless they
         # contain our reserved tag — then we must use the explicit "map" form to
         # avoid colliding with a real codec on read.
-        if _TAG not in obj and all(isinstance(key, str) for key in obj):
+        # Exact str only: a str subclass (a str Enum) may have a registered
+        # codec, which only the "map" form can apply to keys.
+        if _TAG not in obj and all(type(key) is str for key in obj):
             return {key: _to_jsonable(val, ancestors) for key, val in obj.items()}
         return {
             _TAG: "map",
@@ -172,16 +215,37 @@ def _to_jsonable(obj: Any, ancestors: frozenset[int]) -> Any:
             ],
         }
 
-    codec = _lookup_codec(type(obj))
-    if codec is None:
-        raise UnsupportedTypeError(
-            f"no codec registered for type {type(obj).__name__!r}; "
-            f"register one with stash.register_type(...)"
-        )
+    raise UnsupportedTypeError(
+        f"no codec registered for type {type(obj).__name__!r}; "
+        f"register one with objstash.register_type(...)"
+    )
+
+
+def _encode_with(codec: _TypeCodec, obj: Any, ancestors: frozenset[int]) -> Any:
+    """Encode ``obj`` with a registered codec."""
+    try:
+        encoded = codec.encode(obj)
+    except StashError:
+        raise
+    except Exception as exc:
+        message = f"codec {codec.tag!r} failed to encode a {type(obj).__name__}"
+        raise _codec_error(message, exc) from exc
     # Recurse into the codec's output so it may contain other registered types
     # (e.g. a dataclass with a datetime field). Built-in codecs return
     # primitives, for which this is a no-op.
-    return {_TAG: codec.tag, "data": _to_jsonable(codec.encode(obj), ancestors)}
+    return {_TAG: codec.tag, "data": _to_jsonable(encoded, ancestors)}
+
+
+def _codec_error(message: str, exc: Exception) -> Exception:
+    """Map a non-``StashError`` exception raised inside a user codec.
+
+    A ``TypeError`` becomes :class:`UnsupportedTypeError`, which is still a
+    ``TypeError``, so existing ``except TypeError`` handlers keep working;
+    anything else becomes ``StashError``. (A ``StashError`` raised by a codec
+    is re-raised unchanged by the callers.)
+    """
+    error_type = UnsupportedTypeError if isinstance(exc, TypeError) else StashError
+    return error_type(f"{message}: {exc!r}")
 
 
 def _from_jsonable(obj: Any) -> Any:
@@ -198,12 +262,20 @@ def _from_jsonable(obj: Any) -> Any:
             return {_from_jsonable(item) for item in obj["items"]}
         if tag == "map":
             return {_from_jsonable(key): _from_jsonable(val) for key, val in obj["items"]}
+        if tag == _FLOAT_TAG:
+            return float(obj["data"])
         codec = _BY_TAG.get(tag)
         if codec is None:
             raise StashError(f"unknown codec tag {tag!r}; was it registered before reading?")
         # Mirror the recursion in _to_jsonable: reconstruct nested registered
         # types before handing the data to the codec's decode.
-        return codec.decode(_from_jsonable(obj["data"]))
+        data = _from_jsonable(obj["data"])
+        try:
+            return codec.decode(data)
+        except StashError:
+            raise
+        except Exception as exc:
+            raise _codec_error(f"codec {tag!r} failed to decode its data", exc) from exc
     return obj
 
 
@@ -213,8 +285,16 @@ def encode(value: Any) -> tuple[str, str]:
     ``codec`` names the top-level format (always ``"json"`` today); ``payload``
     is the JSON document.
     """
-    jsonable = _to_jsonable(value, frozenset())
-    payload = json.dumps(jsonable, ensure_ascii=False, separators=(",", ":"))
+    try:
+        jsonable = _to_jsonable(value, frozenset())
+        # Non-finite floats are tagged above, so allow_nan=False only guards
+        # against emitting non-standard JSON by mistake.
+        payload = json.dumps(jsonable, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except RecursionError as exc:
+        raise StashError("value is nested too deeply to store") from exc
+    except ValueError as exc:
+        # e.g. an int with more digits than Python will convert to text.
+        raise StashError(f"value cannot be stored: {exc}") from exc
     return ("json", payload)
 
 
@@ -224,6 +304,8 @@ def decode(codec: str, payload: str) -> Any:
         raise StashError(f"unknown storage codec {codec!r}")
     try:
         return _from_jsonable(json.loads(payload))
+    except RecursionError as exc:
+        raise StashError("stored value is nested too deeply to read") from exc
     except (ValueError, TypeError, KeyError) as exc:
         # Invalid JSON, a malformed tagged object, or a codec rejecting its data:
         # the row was corrupted or written by an incompatible codec.
@@ -232,6 +314,7 @@ def decode(codec: str, payload: str) -> Any:
 
 def _register_builtins() -> None:
     """Register codecs for common stdlib types not covered by JSON."""
+    register_type(frozenset, "frozenset", list, frozenset)
     register_type(
         datetime.datetime, "datetime", lambda v: v.isoformat(), datetime.datetime.fromisoformat
     )
@@ -240,11 +323,28 @@ def _register_builtins() -> None:
     register_type(decimal.Decimal, "decimal", str, decimal.Decimal)
     register_type(uuid.UUID, "uuid", str, uuid.UUID)
     register_type(
+        datetime.timedelta,
+        "timedelta",
+        lambda v: [v.days, v.seconds, v.microseconds],
+        lambda v: datetime.timedelta(days=v[0], seconds=v[1], microseconds=v[2]),
+    )
+    register_type(
         bytes,
         "bytes",
         lambda v: base64.b64encode(v).decode("ascii"),
         lambda v: base64.b64decode(v),
     )
+    register_type(
+        bytearray,
+        "bytearray",
+        lambda v: base64.b64encode(v).decode("ascii"),
+        lambda v: bytearray(base64.b64decode(v)),
+    )
+    register_type(complex, "complex", lambda v: [v.real, v.imag], lambda v: complex(v[0], v[1]))
+    # Concrete paths only: a PurePath may be for another OS, and reading it back
+    # as this OS's Path would silently change its meaning.
+    register_type(pathlib.Path, "path", str, pathlib.Path)
+    _BUILTIN_TAGS.update(_BY_TAG)
 
 
 _register_builtins()

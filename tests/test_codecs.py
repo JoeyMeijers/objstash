@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import datetime
+import enum
+import json
 import math
+import pathlib
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
-from objstash import Stash, StashError, UnsupportedTypeError, register_dataclass, register_type
+from objstash import (
+    Stash,
+    StashError,
+    UnsupportedTypeError,
+    _codecs,
+    register_dataclass,
+    register_type,
+)
 from objstash._codecs import decode, encode
 
 
@@ -327,3 +338,217 @@ def test_corrupt_row_raises_stash_error_naming_the_key(payload: str) -> None:
     with pytest.raises(StashError, match="cannot read key 'cfg.broken'"):
         stash.to_dict()
     stash.close()
+
+
+# -- 0.5.0: new builtin codecs, strict JSON, subclasses, error wrapping ----------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        frozenset({1, "a", (2, 3)}),
+        frozenset(),
+        {"fs": frozenset({frozenset({1})})},
+        datetime.timedelta(days=-3, seconds=5, microseconds=7),
+        datetime.timedelta(0),
+        pathlib.Path("some/dir/file.txt"),
+        bytearray(b"\x00\xffabc"),
+        complex(1.5, -2),
+        complex(float("inf"), 0),
+    ],
+)
+def test_new_builtin_types_roundtrip(value: object) -> None:
+    result = roundtrip(value)
+    assert result == value
+    assert type(result) is type(value)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+def test_infinite_floats_are_stored_as_strict_json(value: float) -> None:
+    _, payload = encode(value)
+    json.loads(payload, parse_constant=_reject_constant)
+    assert roundtrip(value) == value
+
+
+def test_nan_is_stored_as_strict_json() -> None:
+    _, payload = encode([float("nan")])
+    json.loads(payload, parse_constant=_reject_constant)
+    assert math.isnan(roundtrip([float("nan")])[0])
+
+
+def test_legacy_bare_nan_payload_still_reads() -> None:
+    assert math.isnan(decode("json", "NaN"))
+
+
+def _reject_constant(name: str) -> Any:
+    raise AssertionError(f"non-standard JSON constant {name}")
+
+
+class Color(enum.IntEnum):
+    RED = 1
+
+
+class Point2(NamedTuple):
+    x: int
+    y: int
+
+
+def test_unregistered_builtin_subclass_decays_to_base_type() -> None:
+    assert type(roundtrip(Color.RED)) is int
+    point = Point2(1, 2)
+    assert roundtrip(point) == (1, 2)
+    assert type(roundtrip(point)) is tuple
+
+
+def test_registered_codec_wins_for_builtin_subclass() -> None:
+    class Level(enum.IntEnum):
+        LOW = 1
+        HIGH = 2
+
+    register_type(Level, "test-level", lambda v: v.name, lambda v: Level[v])
+    assert roundtrip(Level.HIGH) is Level.HIGH
+    assert roundtrip({"lvl": [Level.LOW]}) == {"lvl": [Level.LOW]}
+
+
+def test_structural_tags_are_reserved() -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        register_type(Color, "objstash:float", int, Color)
+
+
+@pytest.mark.usefixtures("restore_registry")
+def test_float_is_still_a_usable_user_tag() -> None:
+    class Temperature(float):
+        pass
+
+    register_type(Temperature, "float", float, Temperature)
+    assert type(roundtrip(Temperature(21.5))) is Temperature
+    assert math.isnan(roundtrip(float("nan")))
+
+
+def test_huge_int_raises_stash_error() -> None:
+    with pytest.raises(StashError, match="cannot be stored"):
+        encode(10**5000)
+
+
+def test_deep_nesting_raises_stash_error() -> None:
+    value: list[Any] = []
+    for _ in range(5000):
+        value = [value]
+    with pytest.raises(StashError, match="nested too deeply"):
+        encode(value)
+    deep = "[" * 100_000 + "]" * 100_000
+    with pytest.raises(StashError, match="nested too deeply"):
+        decode("json", deep)
+
+
+def test_failing_codec_encode_raises_stash_error() -> None:
+    class Boom:
+        pass
+
+    def explode(_: object) -> str:
+        raise AttributeError("no such attribute")
+
+    register_type(Boom, "test-boom-encode", explode, lambda v: Boom())
+    with pytest.raises(StashError, match="failed to encode") as info:
+        encode(Boom())
+    assert isinstance(info.value.__cause__, AttributeError)
+
+
+def test_failing_codec_decode_raises_stash_error() -> None:
+    class Bust:
+        pass
+
+    def explode(_: object) -> object:
+        raise AttributeError("no such attribute")
+
+    register_type(Bust, "test-bust-decode", lambda v: "x", explode)
+    payload = encode(Bust())
+    with pytest.raises(StashError, match="failed to decode"):
+        decode(*payload)
+
+
+def test_unsupported_type_message_names_the_package() -> None:
+    with pytest.raises(UnsupportedTypeError, match=r"objstash\.register_type"):
+        encode(object())
+
+
+@pytest.fixture
+def restore_registry() -> Iterator[None]:
+    by_type, by_tag = dict(_codecs._BY_TYPE), dict(_codecs._BY_TAG)
+    builtin_tags = set(_codecs._BUILTIN_TAGS)
+    yield
+    _codecs._BY_TYPE.clear()
+    _codecs._BY_TYPE.update(by_type)
+    _codecs._BY_TAG.clear()
+    _codecs._BY_TAG.update(by_tag)
+    _codecs._BUILTIN_TAGS.clear()
+    _codecs._BUILTIN_TAGS.update(builtin_tags)
+
+
+@pytest.mark.usefixtures("restore_registry")
+def test_user_codec_registered_before_upgrade_keeps_working() -> None:
+    # Before 0.5.0 this was the documented workaround for frozenset.
+    register_type(frozenset, "frozenset", sorted, frozenset)
+    assert roundtrip(frozenset({2, 1})) == frozenset({1, 2})
+
+
+@pytest.mark.usefixtures("restore_registry")
+def test_user_codec_can_take_over_a_builtin_tag() -> None:
+    class MyPath:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    register_type(MyPath, "path", lambda p: p.text, MyPath)
+    # Rows the application wrote with its own "path" codec still read as MyPath.
+    assert isinstance(decode("json", '{"__stash__":"path","data":"a/b"}'), MyPath)
+    # The built-in Path codec is gone, as it was before objstash had one.
+    with pytest.raises(UnsupportedTypeError):
+        encode(pathlib.Path("a"))
+    # A user's own tag stays protected.
+    with pytest.raises(ValueError, match="already registered"):
+        register_type(Color, "path", int, Color)
+
+
+@pytest.mark.usefixtures("restore_registry")
+def test_codec_type_error_stays_a_type_error() -> None:
+    class Strict:
+        pass
+
+    def reject(_: object) -> str:
+        raise TypeError("malformed instance")
+
+    register_type(Strict, "test-strict", reject, lambda v: Strict())
+    with pytest.raises(TypeError, match="malformed instance") as info:
+        encode(Strict())
+    assert isinstance(info.value, UnsupportedTypeError)
+    assert isinstance(info.value.__cause__, TypeError)
+
+
+@pytest.mark.usefixtures("restore_registry")
+def test_stash_error_from_codec_passes_through() -> None:
+    class Wrapper:
+        pass
+
+    def encode_inner(_: object) -> str:
+        encode(object())  # a codec that itself uses objstash and fails
+        return ""
+
+    def decode_inner(_: object) -> object:
+        raise StashError("own error")
+
+    register_type(Wrapper, "test-wrapper", encode_inner, decode_inner)
+    with pytest.raises(UnsupportedTypeError, match="no codec registered for type 'object'"):
+        encode(Wrapper())
+    with pytest.raises(StashError, match="own error"):
+        decode("json", '{"__stash__":"test-wrapper","data":""}')
+
+
+@pytest.mark.usefixtures("restore_registry")
+def test_registered_str_subclass_keeps_its_type_as_a_dict_key() -> None:
+    class Shade(str, enum.Enum):
+        RED = "red"
+
+    register_type(Shade, "test-shade", lambda c: c.value, Shade)
+    result = roundtrip({Shade.RED: 1, "plain": 2})
+    assert type(next(iter(result))) is Shade
+    assert result == {Shade.RED: 1, "plain": 2}
