@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from objstash import Stash
+from objstash import ConflictError, Stash
 
 
 @pytest.fixture
@@ -152,13 +152,14 @@ def test_alias_from_same_read_shares_state(stash: Stash) -> None:
     assert stash.tags == ["x"]
 
 
-def test_separate_reads_are_independent_snapshots(stash: Stash) -> None:
+def test_stale_snapshot_raises_instead_of_overwriting(stash: Stash) -> None:
     stash.tags = ["a"]
     first = stash.tags
     stash.tags = ["b"]  # overwrite via a new assignment
-    first.append("c")  # mutates the old snapshot, rewriting the key
-    # last write wins: the snapshot's save rewrote the whole value
-    assert stash.tags == ["a", "c"]
+    with pytest.raises(ConflictError, match="'tags'"):
+        first.append("c")
+    # The newer value survives; the stale snapshot did not overwrite it.
+    assert stash.tags == ["b"]
 
 
 # -- interop ----------------------------------------------------------------
@@ -288,7 +289,7 @@ def _record_statements(stash: Stash) -> list[str]:
 
 
 def _writes(statements: list[str]) -> list[str]:
-    return [sql for sql in statements if sql.startswith(("INSERT", "DELETE"))]
+    return [sql for sql in statements if sql.startswith(("INSERT", "UPDATE", "DELETE"))]
 
 
 def test_augmented_assignment_writes_once(stash: Stash) -> None:

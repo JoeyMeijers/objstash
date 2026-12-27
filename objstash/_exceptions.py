@@ -27,3 +27,15 @@ class StorageError(StashError):
     callers do not need to know that SQLite is the backend. Also raised when a
     closed :class:`~objstash.Stash` is used.
     """
+
+
+class ConflictError(StashError):
+    """Raised when a stored container changed since it was read.
+
+    A list, dict or set read from a stash is a snapshot. Mutating it saves the
+    whole value back, but only if the stored value is still the one that was
+    read. Otherwise the key was deleted, replaced, or changed by another reader
+    (in this process or another one), and saving would silently overwrite that
+    change. Re-read the value and apply the mutation again; for read-modify-write
+    that must not conflict, do it inside ``stash.batch()``.
+    """

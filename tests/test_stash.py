@@ -229,3 +229,37 @@ def test_checkpoint_truncates_wal_and_preserves_data(tmp_path: Path) -> None:
     assert second.a == 1
     assert second["k49"] == 49
     second.close()
+
+
+# -- method-name collisions and misspelled methods -------------------------------
+
+
+@pytest.mark.parametrize(
+    "name", ["keys", "get", "setdefault", "clear", "to_dict", "batch", "checkpoint", "close"]
+)
+def test_assigning_a_method_name_raises(stash: Stash, name: str) -> None:
+    with pytest.raises(AttributeError, match="use item access"):
+        setattr(stash, name, 5)
+    assert stash.to_dict() == {}
+    stash[name] = 5  # the documented escape hatch
+    assert stash[name] == 5
+
+
+def test_deleting_a_method_name_raises(stash: Stash) -> None:
+    stash["keys"] = 1
+    with pytest.raises(AttributeError, match="use item access"):
+        del stash.keys
+    assert stash["keys"] == 1
+
+
+def test_namespace_method_names_are_guarded(stash: Stash) -> None:
+    with pytest.raises(AttributeError, match="Namespace method"):
+        stash.settings.keys = 1
+    # Root-only method names are ordinary keys on a namespace.
+    stash.settings.batch = 1
+    assert stash.settings.batch == 1
+
+
+def test_calling_a_namespace_explains_the_mistake(stash: Stash) -> None:
+    with pytest.raises(TypeError, match="'settings.checkpoint'.*not callable"):
+        stash.settings.checkpoint()
