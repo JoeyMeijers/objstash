@@ -32,7 +32,25 @@ re-serializes the whole top-level value on every change.**
   deep mutation persists: `stash.cfg["users"][0]["name"] = "b"` rewrites `cfg`.
 - **Snapshots are point-in-time.** A separate read decodes a fresh copy; aliases
   from the *same* read share state, earlier reads are not retro-updated by later
-  writes (last-write-wins, ADR-0001).
+  writes. (Amended in 0.5.0: a stale snapshot's save raises `ConflictError`
+  instead of overwriting; see ADR-0008.)
+- **Values entering a proxy are detached (added in 0.5.0).** Every mutator
+  round-trips incoming values through the codec (`decode(encode(v))`) before
+  touching the container. An unserializable value then raises before the
+  snapshot changes, so the proxy stays usable. The snapshot never shares
+  objects with the caller, and a proxy of another key stored inside it
+  (`a.extend(stash.b)`, `cfg["k"] = stash.d`) becomes a copy instead of staying
+  bound to its own key. One exception: a proxy from the *same* read put back
+  into an element of its container (`d["k"] = d["k"]`) keeps its object, so
+  later mutations through that proxy are not silently cut off. If keeping it
+  would make the container contain itself, it is copied after all. Tuples are
+  only rebuilt for wrapping when their type is exactly `tuple`, so a registered
+  `namedtuple` keeps its type.
+- **What a proxy hands out is a proxy or a detached copy (added in 0.5.0).**
+  Slices, `copy()`, `copy.copy()`, `+`, `*` and dict `|` return deep copies.
+  Shallow ones shared nested containers with the snapshot, so changes made
+  through them leaked into the key at the next save. Tuples are wrapped
+  element-wise, so a list inside a tuple persists its mutations.
 - **Proxies are unwrapped by the serializer** through a duck-typed
   `__stash_proxy__` marker, so assigning a proxy elsewhere stores its underlying
   value without a circular import between `_codecs` and `_proxies`.
@@ -67,10 +85,12 @@ Reads that vivify (a missing namespace) are unaffected; only stored container
 ### Negative
 
 - Every mutation re-serializes the entire top-level value: O(size) per
-  operation. Hot loops mutating one large value are slow; the planned
-  `batch()` context (phase 4) will coalesce writes within a transaction.
-- Snapshot semantics can surprise: a value captured before an external write is
-  stale, and mutating it rewrites the whole key (last-write-wins).
+  operation outside a batch. Inside `batch()`, saves of a held proxy are
+  deferred and coalesced into one encode (ADR-0008).
+- Snapshot semantics can surprise: a value captured before another write is
+  stale, and mutating it raises `ConflictError` (ADR-0008).
+- Detaching costs an encode/decode of each inserted value, proportional to the
+  value inserted, not to the container.
 - The proxy must mirror the container API; an unimplemented method would not
   persist. The mutator surface is covered by tests to prevent silent gaps, and
   the ABC bases (0.3.0) supply the read-only surface.

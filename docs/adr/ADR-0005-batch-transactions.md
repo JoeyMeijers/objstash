@@ -30,9 +30,22 @@ SQLite transaction.**
   on the busy timeout and read-modify-write blocks such as `stash.n += 1` are
   atomic across connections, not just across threads.) All writes in the block — including mutation-proxy re-saves —
   land in that single transaction.
-- **Reentrant**: nested `batch()` calls join the outer transaction via a depth
-  counter; only the outermost commits, and an exception anywhere rolls the whole
-  thing back.
+- **Reentrant**: nested `batch()` calls run inside the outer transaction and
+  only the outermost commits. (Amended in 0.5.0: originally a depth counter, so
+  an exception caught between an inner and the outer batch still committed the
+  failed inner block. Nested levels are now `SAVEPOINT`s: an exception leaving
+  an inner batch rolls back just that batch, and an uncaught one still rolls
+  back everything as it propagates.)
+- **Failure handling** (added in 0.5.0): if the final flush or `COMMIT` fails,
+  the transaction is rolled back before the error propagates, so the next batch
+  does not fail with "cannot start a transaction within a transaction". If the
+  stash is closed inside a batch, the rollback is skipped (closing already
+  discarded the transaction), so the caller's original exception is not masked.
+- **asyncio** (added in 0.5.0): the `RLock` is reentrant on the event-loop
+  thread, so a second task writing while a batch awaited used to join, and roll
+  back with, that batch. The store records the task that opened the batch and
+  raises `StashError` on access from any other task. Do not `await` inside
+  `batch()`.
 - **Locking**: a transaction is global to the shared connection, so the
   connection lock is held for the batch's entire duration. The lock was changed
   from `Lock` to `RLock` so the batching thread can still call the per-operation
@@ -58,8 +71,9 @@ SQLite transaction.**
 - A long-running or blocking operation inside `batch()` stalls other writers,
   including other processes (the write lock is held from entry, even for a
   read-only batch); callers should keep batches short.
-- Proxy mutations still re-encode the whole value per change (ADR-0004); batch
-  reduces commits, not re-encoding work.
+- Proxy saves are deferred inside a batch (ADR-0008), so a held proxy is
+  encoded once per batch; re-reading the key each time (`stash.big.append(x)`
+  in a loop) still flushes and re-encodes on every read.
 
 ## Alternatives
 
@@ -68,5 +82,8 @@ SQLite transaction.**
   visibility questions; deferred until there is a server-style use case.
 - **Autocommit-only, document manual SQL for bulk** — rejected: leaks the
   database abstraction the project is built to hide.
-- **Savepoints for nested batches** — unnecessary; a depth counter gives the
-  same all-or-nothing nesting semantics more simply.
+- **Depth counter for nested batches** (the original choice) — superseded in
+  0.5.0: it cannot roll back an inner block whose exception the caller catches.
+- **Mark the transaction doomed when an inner batch fails** — rejected in favour
+  of savepoints: it would force the whole batch to fail even when the caller
+  handled the inner error deliberately.

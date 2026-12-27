@@ -26,8 +26,27 @@ pickle.**
   non-string keys are preserved via tagged objects
   (`{"__stash__": <tag>, ...}`).
 - A registry maps types to `(tag, encode, decode)`. Built-ins cover `datetime`,
-  `date`, `time`, `Decimal`, `UUID`, and `bytes`. Users extend it with
-  `register_type(...)`.
+  `date`, `time`, `timedelta`, `Decimal`, `UUID`, `bytes`, `bytearray`,
+  `frozenset`, `complex` and `pathlib.Path` (concrete paths only: a pure path
+  may be for another OS). Users extend it with `register_type(...)`. A user
+  codec may take over the tag of a built-in one (the built-in codec is then
+  removed), so an application that registered its own `"path"` or
+  `"frozenset"` codec before objstash shipped one keeps reading its data. Tags
+  registered by the user stay protected.
+- (Added in 0.5.0.) Non-finite floats are tagged
+  (`{"__stash__": "objstash:float", "data": "nan"}`; namespaced because
+  `"float"` is a plausible user tag) and payloads are written with `allow_nan=False`, so every
+  row is strict JSON that SQLite's `json_*` functions accept. Rows written by
+  older versions with a bare `NaN` still read.
+- (Added in 0.5.0.) Subclasses of the builtin types (`IntEnum`, `namedtuple`,
+  `OrderedDict`, `str` subclasses) use a codec registered for their exact type
+  or a base when one exists. Before, the walker matched them as plain
+  `int`/`tuple`/`dict` first, so a registered codec was ignored. Without a
+  codec they are stored as the builtin base type and read back as it. This also
+  applies to dict keys: a dict whose keys are not all exactly `str` uses the
+  `"map"` form, so a registered `str` Enum key keeps its type.
+  Reconstructing them by class name is rejected for the same reason as
+  automatic dataclasses (below).
 - A codec's encoded output is recursed back through the serializer, so it may
   contain other registered or structural types (e.g. a dataclass with a
   `datetime` field). Built-in codecs return primitives, for which this is a

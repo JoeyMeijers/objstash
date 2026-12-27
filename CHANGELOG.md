@@ -6,6 +6,86 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ConflictError` (a `StashError`): raised when a mutated list/dict/set changed
+  in storage since it was read, instead of overwriting the change (ADR-0008).
+- `Stash(path, timeout=...)`: seconds to wait for another writer's lock
+  (default 5).
+- Built-in codecs for `frozenset`, `timedelta`, `bytearray`, `complex` and
+  `pathlib.Path`.
+- Inside `batch()`, mutations of a held proxy are saved once at the end
+  instead of on every change: 5000 appends went from 1.28 s to 0.01 s.
+
+### Fixed
+
+- A proxy kept after its key was deleted or replaced wrote the key back. If the
+  key had become a namespace in the meantime, this left the database in a state
+  where `to_dict()`, `repr()` and `==` raised.
+- Nested `batch()`: an exception caught between an inner and the outer batch no
+  longer commits the failed inner block. Nested batches are savepoints.
+- A failed `COMMIT` left the transaction open, so the next batch failed. It is
+  now rolled back.
+- Closing a stash inside a batch masked the block's original exception.
+- Under asyncio, a task writing while another task's batch was suspended at an
+  `await` was swept into (and rolled back with) that batch. It now raises
+  `StashError`.
+- Lost updates: concurrent mutations of the same container (other processes,
+  or two reads in one process) silently dropped all but one. They now raise
+  `ConflictError`.
+- A proxy of another key stored inside a container (`a.extend(stash.b)`,
+  `cfg["k"] = stash.d`, `stash.setdefault("b", stash.a)`) kept writing to its
+  original key.
+- An unserializable value put into a proxy left it in the container, so every
+  later mutation failed too. Values are now validated before the container
+  changes.
+- A proxy mutated inside a rolled-back batch re-persisted the rolled-back
+  change on its next save. It now raises `ConflictError`.
+- Lists inside tuples were not proxied, so their mutations were not saved.
+- Slices, `copy()`, `+`, `*` and `|` shared nested containers with the stored
+  snapshot, so changes made through them leaked into the next save. They are
+  now deep copies.
+- No-op mutations (such as `discard` of a missing element) no longer write.
+- `ResourceWarning: unclosed database` when a stash was garbage collected
+  without `close()`.
+- A codec registered for a subclass of a builtin type (e.g. an `IntEnum`) was
+  ignored.
+- `nan`/`inf` were written as non-standard JSON that SQLite's JSON functions
+  reject. Existing rows still read.
+- Errors that escaped `StashError`: lone surrogates (`UnicodeEncodeError`), huge
+  ints (`ValueError`), deep nesting (`RecursionError`), and exceptions raised by
+  a codec.
+- Error messages referred to `stash.register_type` instead of
+  `objstash.register_type`.
+
+### Changed
+
+- **Breaking:** mutating a stale snapshot raises `ConflictError` instead of
+  overwriting (last-write-wins still applies to assignments).
+- **Breaking:** assigning or deleting an attribute that collides with a method
+  (`stash.keys = 5`) raises `AttributeError`. It used to be stored silently and
+  could never be read back by attribute. Use item access.
+- **Breaking:** using a `Stash` in a child process after `fork()` raises
+  `StorageError`; open a new one in the child.
+- The new built-in codec tags (`frozenset`, `timedelta`, `bytearray`,
+  `complex`, `path`) do not clash with codecs you already registered: a codec
+  you register under one of them replaces the built-in one, so, for example,
+  `register_type(frozenset, "frozenset", ...)` keeps working. `nan`/`inf` use
+  the namespaced tag `objstash:float`.
+- Values put into a proxy are copied in their stored form, so later changes to
+  the caller's object are no longer persisted by accident. As with any read,
+  an unregistered builtin subclass (`IntEnum`, `namedtuple`, `OrderedDict`)
+  becomes its base type inside the container immediately, not only after a
+  re-read. `setdefault` returns a scalar default unchanged. Putting a nested
+  proxy back into its own container (`d["k"] = d["k"]`) keeps it connected.
+- Calling a `Namespace` (e.g. a misspelled method) raises a `TypeError` that
+  names the path.
+- Exceptions raised inside a registered codec now arrive in the library's
+  hierarchy, with the original as `__cause__`. A `TypeError` becomes
+  `UnsupportedTypeError`, so it is still a `TypeError`. A `StashError` passes
+  through. Anything else becomes `StashError`. Code that caught a codec's own
+  exception type should catch `StashError`.
+
 ## [0.4.0] - 2026-10-24
 
 ### Added
