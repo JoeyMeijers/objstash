@@ -256,3 +256,16 @@ def test_to_dict_uses_one_query(stash: Stash) -> None:
     stash._store._conn.set_trace_callback(statements.append)
     stash.to_dict()
     assert len(statements) == 1
+
+
+def test_get_and_setdefault_return_existing_namespace() -> None:
+    stash = Stash(":memory:")
+    stash.settings.theme = "dark"
+    assert stash.get("settings") == {"theme": "dark"}
+    assert stash["settings"] == {"theme": "dark"}
+    assert stash.setdefault("settings", 0) == {"theme": "dark"}
+    other = Stash(":memory:")
+    other.settings.theme = "dark"
+    assert stash.settings == other.settings
+    other.close()
+    stash.close()

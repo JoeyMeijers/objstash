@@ -9,22 +9,26 @@ demand::
     stash.window.width = 1200      # creates the "window" namespace
     stash.window.height = 800
 
-Most behaviour lives in :class:`stash._namespace._Node`, shared with
-:class:`~stash._namespace.Namespace`. ``Stash`` adds connection lifecycle.
+Most behaviour lives in :class:`objstash._namespace._Node`, shared with
+:class:`~objstash._namespace.Namespace`. ``Stash`` adds connection lifecycle.
 
-Reserved names: methods such as ``get``, ``setdefault``, ``keys``, ``to_dict``
-and ``close`` live on the class, so ``stash.get`` returns the method, not a
-stored value. Use item access (``stash["get"]``) for keys that collide with a
-method name or are not valid identifiers.
+Reserved names: methods such as ``get``, ``setdefault``, ``keys``, ``clear``,
+``to_dict``, ``batch``, ``checkpoint`` and ``close`` live on the class, so
+``stash.get`` returns the method and ``stash.get = 1`` raises
+``AttributeError``. Use item access (``stash["get"]``) for keys that collide
+with a method name, start with ``_``, or are not valid identifiers.
 """
 
 from __future__ import annotations
 
 import os
 from contextlib import AbstractContextManager
+from typing import TypeVar
 
 from ._namespace import _Node
 from ._store import Store
+
+_StashT = TypeVar("_StashT", bound="Stash")
 
 
 class Stash(_Node):
@@ -40,7 +44,7 @@ class Stash(_Node):
         {'width': 1200}
     """
 
-    def __init__(self, path: str | os.PathLike[str] = "stash.db") -> None:
+    def __init__(self, path: str | os.PathLike[str] = "stash.db", *, timeout: float = 5.0) -> None:
         """Open (creating if needed) the stash at ``path``.
 
         Args:
@@ -48,11 +52,15 @@ class Stash(_Node):
                 ``stash.db`` in the current directory; use an explicit path for
                 anything beyond quick scripts. ``":memory:"`` creates an
                 ephemeral, in-process stash.
+            timeout: Seconds to wait for another connection's write lock before
+                raising :class:`~objstash.StorageError`. Raise it for many
+                concurrent writer processes.
 
         Raises:
             StorageError: If the file cannot be opened or is not a database.
+            ValueError: If ``timeout`` is negative.
         """
-        object.__setattr__(self, "_store", Store(path))
+        object.__setattr__(self, "_store", Store(path, timeout))
         object.__setattr__(self, "_prefix", "")
 
     def batch(self) -> AbstractContextManager[None]:
@@ -60,6 +68,8 @@ class Stash(_Node):
 
         Faster for hot loops (one commit instead of many) and all-or-nothing:
         an exception inside the block rolls back every write made within it.
+        Nested batches are savepoints: an exception leaving an inner batch rolls
+        back just that batch. Do not ``await`` inside a batch.
 
         Example:
             >>> stash = Stash(":memory:")
@@ -82,7 +92,7 @@ class Stash(_Node):
         """Close the underlying database connection."""
         self._store.close()
 
-    def __enter__(self) -> Stash:
+    def __enter__(self: _StashT) -> _StashT:
         return self
 
     def __exit__(self, *exc: object) -> None:

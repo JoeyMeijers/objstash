@@ -14,8 +14,16 @@ callback, so deep mutation persists too::
 
 Proxies are thin views over a point-in-time snapshot: a separate read decodes a
 fresh copy. Aliases obtained from the *same* read share state; values fetched by
-an earlier read are not retro-updated by a later write (last-write-wins, per
-ADR-0001).
+an earlier read are not retro-updated by a later write. Saving is a
+compare-and-swap, so a stale snapshot raises ``ConflictError`` rather than
+overwriting the newer value (ADR-0004).
+
+Values entering a proxy are round-tripped through the codec first
+(:func:`_detach`). That validates them *before* the container changes, so an
+unserializable value leaves the snapshot untouched, and it copies them, so the
+snapshot never shares objects with the caller or with another key's proxy.
+For the same reason everything a proxy hands out that is not itself a proxy
+(slices, ``copy()``, ``+``, ``|``) is a deep copy.
 
 Each proxy also inherits from the matching ``collections.abc`` base
 (``MutableSequence``, ``MutableMapping``, ``MutableSet``), so it passes
@@ -44,6 +52,42 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from typing import Any
 
+from ._codecs import decode, encode
+from ._exceptions import StashError
+
+
+def _detach(value: Any) -> Any:
+    """Return a stored-form copy of ``value``; raise if it cannot be stored.
+
+    Equivalent to what a fresh read would return after saving ``value``:
+    proxies become plain containers and nothing is shared with the original.
+    """
+    codec, payload = encode(value)
+    try:
+        payload.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # JSON accepts lone surrogates but SQLite cannot store them; refuse
+        # now, before the container changes, rather than when it is saved.
+        raise StashError(f"value contains a lone surrogate and cannot be stored: {exc}") from exc
+    return decode(codec, payload)
+
+
+def _reaches(root: Any, target: Any) -> bool:
+    """Whether ``target`` is ``root`` or nested anywhere inside it (by identity)."""
+    stack, seen = [root], set()
+    while stack:
+        node = stack.pop()
+        if node is target:
+            return True
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+    return False
+
 
 def _plain(value: Any) -> Any:
     """Return a proxy's underlying container, or ``value`` unchanged.
@@ -62,6 +106,10 @@ def wrap(value: Any, save: Callable[[], None]) -> Any:
         return DictProxy(value, save)
     if isinstance(value, set):
         return SetProxy(value, save)
+    if type(value) is tuple:
+        # A tuple cannot change, but containers inside it can. Exact type only:
+        # rebuilding a registered subclass (a namedtuple) would lose its type.
+        return tuple(wrap(item, save) for item in value)
     return value
 
 
@@ -80,6 +128,22 @@ class _Proxy:
     def _wrap(self, value: Any) -> Any:
         return wrap(value, self._save)
 
+    def _incoming(self, value: Any) -> Any:
+        """Prepare a value that replaces an element of this container.
+
+        A proxy from this same read (``d["k"] = d["k"]``) keeps its object, so
+        changes made later through that proxy still reach the stored value
+        (detaching it would silently cut them off), unless that would make the
+        container contain itself. Everything else is detached.
+        """
+        if (
+            isinstance(value, _Proxy)
+            and value._save == self._save
+            and not _reaches(value._data, self._data)
+        ):
+            return value._data
+        return _detach(value)
+
     def __len__(self) -> int:
         return len(self._data)
 
@@ -95,11 +159,16 @@ class _Proxy:
         return repr(self._data)
 
     def copy(self) -> Any:
-        """Return a shallow, plain (unproxied, unsaved) copy of the container."""
-        return self._data.copy()
+        """Return a plain, detached copy of the container.
+
+        Deep rather than shallow: a shallow copy would share nested containers
+        with the snapshot, and changes made through it would be written to the
+        key by the next save.
+        """
+        return copy.deepcopy(self._data)
 
     def __copy__(self) -> Any:
-        return self._data.copy()
+        return copy.deepcopy(self._data)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Any:
         # Without this, deepcopy would clone the proxy along with its save
@@ -116,13 +185,16 @@ class ListProxy(_Proxy, MutableSequence[Any]):
     __slots__ = ()
 
     def __getitem__(self, index: Any) -> Any:
-        result = self._data[index]
         if isinstance(index, slice):
-            return result  # a fresh copy; wrapping would be misleading
-        return self._wrap(result)
+            # A detached copy; wrapping would be misleading.
+            return copy.deepcopy(self._data[index])
+        return self._wrap(self._data[index])
 
     def __setitem__(self, index: Any, value: Any) -> None:
-        self._data[index] = value
+        if isinstance(index, slice):
+            self._data[index] = _detach(list(value))
+        else:
+            self._data[index] = self._incoming(value)
         self._save()
 
     def __delitem__(self, index: Any) -> None:
@@ -136,15 +208,15 @@ class ListProxy(_Proxy, MutableSequence[Any]):
         return (self._wrap(item) for item in reversed(self._data))
 
     def __add__(self, other: Any) -> list[Any]:
-        combined: list[Any] = self._data + list(other)
+        combined: list[Any] = copy.deepcopy(self._data) + copy.deepcopy(list(_plain(other)))
         return combined
 
     def __radd__(self, other: Any) -> list[Any]:
-        combined: list[Any] = list(other) + self._data
+        combined: list[Any] = copy.deepcopy(list(_plain(other))) + copy.deepcopy(self._data)
         return combined
 
     def __mul__(self, count: int) -> list[Any]:
-        repeated: list[Any] = self._data * count
+        repeated: list[Any] = [copy.deepcopy(item) for item in self._data * count]
         return repeated
 
     __rmul__ = __mul__
@@ -160,7 +232,7 @@ class ListProxy(_Proxy, MutableSequence[Any]):
         return occurrences
 
     def __iadd__(self, other: Any) -> ListProxy:
-        self._data.extend(other)
+        self._data.extend(_detach(list(other)))
         self._save()
         return self
 
@@ -170,15 +242,15 @@ class ListProxy(_Proxy, MutableSequence[Any]):
         return self
 
     def append(self, value: Any) -> None:
-        self._data.append(value)
+        self._data.append(_detach(value))
         self._save()
 
     def extend(self, values: Any) -> None:
-        self._data.extend(values)
+        self._data.extend(_detach(list(values)))
         self._save()
 
     def insert(self, index: int, value: Any) -> None:
-        self._data.insert(index, value)
+        self._data.insert(index, _detach(value))
         self._save()
 
     def remove(self, value: Any) -> None:
@@ -211,8 +283,13 @@ class DictProxy(_Proxy, MutableMapping[Any, Any]):
     def __getitem__(self, key: Any) -> Any:
         return self._wrap(self._data[key])
 
+    def _stored_key(self, key: Any) -> Any:
+        # Reuse the stored key when present: a detached copy of a NaN key
+        # would not compare equal to it (NaN != NaN) and would add a new entry.
+        return key if key in self._data else _detach(key)
+
     def __setitem__(self, key: Any, value: Any) -> None:
-        self._data[key] = value
+        self._data[self._stored_key(key)] = self._incoming(value)
         self._save()
 
     def __delitem__(self, key: Any) -> None:
@@ -232,7 +309,8 @@ class DictProxy(_Proxy, MutableMapping[Any, Any]):
 
     def setdefault(self, key: Any, default: Any = None) -> Any:
         if key not in self._data:
-            self._data[key] = default
+            key = self._stored_key(key)
+            self._data[key] = _detach(default)
             self._save()
         return self._wrap(self._data[key])
 
@@ -251,20 +329,23 @@ class DictProxy(_Proxy, MutableMapping[Any, Any]):
         self._save()
 
     def update(self, *args: Any, **kwargs: Any) -> None:
-        self._data.update(*args, **kwargs)
+        self._merge(dict(*args, **kwargs))
+
+    def _merge(self, incoming: dict[Any, Any]) -> None:
+        prepared = {self._stored_key(key): self._incoming(val) for key, val in incoming.items()}
+        self._data.update(prepared)
         self._save()
 
     def __or__(self, other: Any) -> dict[Any, Any]:
-        merged: dict[Any, Any] = self._data | _plain(other)
+        merged: dict[Any, Any] = copy.deepcopy(self._data) | copy.deepcopy(_plain(other))
         return merged
 
     def __ror__(self, other: Any) -> dict[Any, Any]:
-        merged: dict[Any, Any] = _plain(other) | self._data
+        merged: dict[Any, Any] = copy.deepcopy(_plain(other)) | copy.deepcopy(self._data)
         return merged
 
     def __ior__(self, other: Any) -> DictProxy:
-        self._data.update(other)
-        self._save()
+        self._merge(dict(_plain(other)))
         return self
 
 
@@ -272,6 +353,11 @@ class SetProxy(_Proxy, MutableSet[Any]):
     """A ``set`` view whose mutations are persisted."""
 
     __slots__ = ()
+
+    def _incoming_elements(self, values: Iterable[Any]) -> set[Any]:
+        # Reuse elements already stored: a detached copy of a NaN element would
+        # not match it (NaN != NaN), so add/^= would duplicate instead of match.
+        return {value if value in self._data else _detach(value) for value in values}
 
     @classmethod
     def _from_iterable(cls, iterable: Iterable[Any]) -> set[Any]:
@@ -312,14 +398,14 @@ class SetProxy(_Proxy, MutableSet[Any]):
         self._save()
 
     def symmetric_difference_update(self, other: Iterable[Any]) -> None:
-        self._data.symmetric_difference_update(other)
+        self._data.symmetric_difference_update(self._incoming_elements(other))
         self._save()
 
     def __iter__(self) -> Iterator[Any]:
         return iter(self._data)
 
     def add(self, value: Any) -> None:
-        self._data.add(value)
+        self._data.add(next(iter(self._incoming_elements([value]))))
         self._save()
 
     def discard(self, value: Any) -> None:
@@ -340,13 +426,13 @@ class SetProxy(_Proxy, MutableSet[Any]):
         self._save()
 
     def update(self, *others: Any) -> None:
-        self._data.update(*others)
+        self._data.update(self._incoming_elements(set().union(*others)))
         self._save()
 
     # The ignores mirror typeshed's MutableSet: in-place operators keep the
     # element type, while ``|``/``^`` may widen it, which mypy flags.
     def __ior__(self, other: AbstractSet[Any]) -> SetProxy:  # type: ignore[misc]
-        self._data |= _plain(other)
+        self._data |= self._incoming_elements(_plain(other))
         self._save()
         return self
 
@@ -361,6 +447,6 @@ class SetProxy(_Proxy, MutableSet[Any]):
         return self
 
     def __ixor__(self, other: AbstractSet[Any]) -> SetProxy:  # type: ignore[misc]
-        self._data ^= _plain(other)
+        self._data ^= self._incoming_elements(_plain(other))
         self._save()
         return self

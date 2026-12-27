@@ -4,7 +4,7 @@ Keys are dotted paths: ``stash.settings.theme = "dark"`` stores the value under
 ``"settings.theme"``. A *namespace* is any path that has descendants but no
 scalar of its own; reading it yields a :class:`Namespace` bound to that prefix.
 
-:class:`_Node` holds the behaviour shared by the root :class:`~stash.Stash` and
+:class:`_Node` holds the behaviour shared by the root :class:`~objstash.Stash` and
 nested :class:`Namespace` objects. The two differ only in how a child key is
 formed (the root has an empty prefix) and in lifecycle (the root owns the
 database connection).
@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from ._codecs import decode, encode
-from ._exceptions import StashError
+from ._exceptions import ConflictError, StashError
 from ._proxies import wrap
 from ._store import Store
 
@@ -53,6 +53,61 @@ def _decode_at(key: str, row: tuple[str, str]) -> Any:
         raise StashError(f"cannot read key {key!r}: {exc}") from exc
 
 
+class _Binding:
+    """Ties a decoded container to the stored row it was read from.
+
+    Mutation proxies call :meth:`save` after every change. The save is a
+    compare-and-swap against the row as it was read (or last written by this
+    binding): if the key was deleted, replaced, or changed by another reader in
+    the meantime, it raises :class:`ConflictError` instead of resurrecting or
+    overwriting it (ADR-0004). Inside ``batch()`` the save is deferred, so N
+    mutations cost one encode.
+    """
+
+    __slots__ = ("_store", "key", "_value", "_row", "_stale")
+
+    def __init__(self, store: Store, key: str, value: Any, row: tuple[str, str]) -> None:
+        self._store = store
+        self.key = key
+        self._value = value
+        self._row = row
+        self._stale = False
+
+    def save(self) -> None:
+        if self._stale:
+            raise self._conflict("its earlier change could not be saved or was rolled back")
+        if not self._store.defer(self):
+            self.flush()
+
+    def flush(self) -> None:
+        row = encode(self._value)
+        if row == self._row:
+            return  # no-op mutation (e.g. discard of a missing element)
+        if not self._store.replace(self.key, self._row, row):
+            # A set's payload order depends on the writing process's hash seed,
+            # so an unchanged set can re-encode differently. Only compared on
+            # this (rare) path: if nothing changed, there is nothing to save.
+            if _decode_at(self.key, self._row) == self._value:
+                return
+            raise self._conflict("it was deleted, replaced, or changed since it was read")
+        self._row = row
+        self._store.written(self)
+
+    def expected_row(self) -> tuple[str, str]:
+        return self._row
+
+    def abandon(self) -> None:
+        # The in-memory value now holds changes the database no longer has.
+        self._stale = True
+
+    def _conflict(self, reason: str) -> ConflictError:
+        return ConflictError(
+            f"cannot save key {self.key!r}: {reason}. Read it again and repeat the change; "
+            "mutate a key through a single read, and use stash.batch() around "
+            "read-modify-write that other processes must not interleave"
+        )
+
+
 class _Node:
     """Behaviour shared by the root stash and nested namespaces."""
 
@@ -75,19 +130,15 @@ class _Node:
         """Return the value at ``key``, or a (possibly empty) child namespace."""
         row = self._store.get(key)
         if row is not None:
-            return self._wrap_value(key, _decode_at(key, row))
+            return self._wrap_row(key, row)
         return Namespace(self._store, key)
 
-    def _wrap_value(self, key: str, value: Any) -> Any:
-        """Wrap a stored container so in-place mutations persist back to ``key``."""
-        if not isinstance(value, (list, dict, set)):
+    def _wrap_row(self, key: str, row: tuple[str, str]) -> Any:
+        """Decode a stored row; wrap containers so in-place mutations persist to ``key``."""
+        value = _decode_at(key, row)
+        if not isinstance(value, (list, dict, set, tuple)):
             return value
-        store = self._store
-
-        def save() -> None:
-            store.put(key, *encode(value))
-
-        return wrap(value, save)
+        return wrap(value, _Binding(self._store, key, value, row).save)
 
     def _assign(self, key: str, value: Any) -> None:
         """Store ``value`` at ``key``, replacing any namespace or ancestor scalar.
@@ -105,19 +156,22 @@ class _Node:
         saves, then Python reassigns the same value. A stored value row implies
         no descendants or ancestor scalars exist, so there is nothing to clear.
         """
-        codec, payload = encode(value)
-        if self._store.get(key) == (codec, payload):
+        self._assign_row(key, encode(value))
+
+    def _assign_row(self, key: str, row: tuple[str, str]) -> None:
+        """Store an already encoded ``(codec, payload)`` row; see :meth:`_assign`."""
+        if self._store.get(key) == row:
             return
         parts = key.split(".")
-        with self._store.transaction():
+        with self._store.atomic():
             self._store.delete_prefix(key + ".")
             for depth in range(1, len(parts)):
                 self._store.delete(".".join(parts[:depth]))
-            self._store.put(key, codec, payload)
+            self._store.put(key, *row)
 
     def _delete(self, key: str) -> bool:
         """Delete the scalar and/or subtree at ``key``; return whether anything went."""
-        with self._store.transaction():
+        with self._store.atomic():
             removed_scalar = self._store.delete(key)
             removed_children = self._store.delete_prefix(key + ".")
         return removed_scalar or removed_children > 0
@@ -133,16 +187,33 @@ class _Node:
             raise AttributeError(name)
         return self._resolve(self._key(name))
 
+    def _check_method_name(self, name: str) -> None:
+        """Reject attribute names that collide with a method.
+
+        ``node.keys = 5`` would be stored, but ``node.keys`` keeps returning the
+        method, so the value could never be read back by attribute. Point at
+        item access instead of storing it silently.
+        """
+        if hasattr(type(self), name):
+            raise AttributeError(
+                f"{name!r} is a {type(self).__name__} method; use item access for this key: "
+                f"[{name!r}]"
+            )
+
     def __setattr__(self, name: str, value: Any) -> None:
         if name.startswith("_"):
+            # Private names are plain in-memory instance attributes (handy for
+            # subclasses); they are never stored.
             object.__setattr__(self, name, value)
             return
+        self._check_method_name(name)
         self._assign(self._key(name), value)
 
     def __delattr__(self, name: str) -> None:
         if name.startswith("_"):
             object.__delattr__(self, name)
             return
+        self._check_method_name(name)
         # Forgiving, like attribute reads: deleting an absent key is a no-op.
         # Use item access (``del node["x"]``) if you want a strict KeyError.
         self._delete(self._key(name))
@@ -153,7 +224,7 @@ class _Node:
         full = self._key(_check_key(key))
         row = self._store.get(full)
         if row is not None:
-            return self._wrap_value(full, _decode_at(full, row))
+            return self._wrap_row(full, row)
         if self._store.has_prefix(full + "."):
             return Namespace(self._store, full)
         raise KeyError(key)
@@ -175,26 +246,38 @@ class _Node:
         full = self._key(_check_key(key))
         row = self._store.get(full)
         if row is not None:
-            return self._wrap_value(full, _decode_at(full, row))
+            return self._wrap_row(full, row)
         if self._store.has_prefix(full + "."):
             return Namespace(self._store, full)
         return default
 
     def setdefault(self, key: str, default: Any) -> Any:
-        """Return the existing value at ``key`` or store and return ``default``."""
+        """Return the existing value at ``key`` or store and return ``default``.
+
+        A stored container ``default`` is returned as a fresh read of what was
+        saved, not as ``default`` itself, so mutating the result never touches
+        the caller's object (or, if ``default`` was another key's proxy, that
+        other key). Any other ``default`` is returned unchanged, keeping its
+        exact type (an ``IntEnum`` member stays one).
+        """
         full = self._key(_check_key(key))
         row = self._store.get(full)
         if row is not None:
-            return self._wrap_value(full, _decode_at(full, row))
+            return self._wrap_row(full, row)
         if self._store.has_prefix(full + "."):
             return Namespace(self._store, full)
-        self._assign(full, default)
-        return self._wrap_value(full, default)
+        row = encode(default)
+        self._assign_row(full, row)
+        if not isinstance(default, (list, dict, set, tuple)) and not getattr(
+            default, "__stash_proxy__", False
+        ):
+            return default
+        return self._wrap_row(full, row)
 
     def clear(self) -> None:
         """Delete everything under this node.
 
-        On the root :class:`~stash.Stash` this wipes the whole store; on a
+        On the root :class:`~objstash.Stash` this wipes the whole store; on a
         namespace it removes only that subtree.
         """
         self._store.delete_prefix(self._scan)
@@ -256,6 +339,15 @@ class Namespace(_Node):
     def __init__(self, store: Store, prefix: str) -> None:
         object.__setattr__(self, "_store", store)
         object.__setattr__(self, "_prefix", prefix)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # Reached when a method name is misspelled or called on the wrong node
+        # (``stash.settings.batch()``): attribute reads auto-vivify, so the
+        # typo yields an empty Namespace. Say so instead of "not callable".
+        raise TypeError(
+            f"no method or callable value at {self._prefix!r}: a Namespace is not callable "
+            "(misspelled method, or a method that only exists on the root Stash?)"
+        )
 
     def __repr__(self) -> str:
         return f"Namespace({self._prefix!r}, {self.to_dict()!r})"

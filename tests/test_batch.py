@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import multiprocessing
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from objstash import Stash
+from objstash import ConflictError, Stash, StashError, StorageError
 
 
 @pytest.fixture
@@ -161,3 +164,176 @@ def test_concurrent_batches_across_connections(tmp_path: Path) -> None:
     reader = Stash(db)
     assert reader.counter == 4 * iterations
     reader.close()
+
+
+# -- nested batches are savepoints -------------------------------------------
+
+
+def test_caught_exception_in_nested_batch_rolls_back_only_that_batch(stash: Stash) -> None:
+    with stash.batch():
+        stash.before = 1
+        try:
+            with stash.batch():
+                stash.a = 1
+                raise RuntimeError("inner")
+        except RuntimeError:
+            pass
+        stash.b = 2
+    assert stash.to_dict() == {"before": 1, "b": 2}
+
+
+def test_uncaught_exception_in_nested_batch_rolls_back_everything(stash: Stash) -> None:
+    with pytest.raises(RuntimeError), stash.batch():
+        stash.a = 1
+        with stash.batch():
+            stash.b = 2
+            raise RuntimeError("inner")
+    assert stash.to_dict() == {}
+
+
+def test_deferred_save_before_nested_batch_survives_its_rollback(stash: Stash) -> None:
+    stash.tags = []
+    with stash.batch():
+        tags = stash.tags
+        tags.append("outer")  # deferred
+        try:
+            with stash.batch():
+                stash.x = 1
+                raise RuntimeError("inner")
+        except RuntimeError:
+            pass
+    assert stash.tags == ["outer"]
+    assert "x" not in stash
+
+
+def test_three_levels_of_nesting(stash: Stash) -> None:
+    with stash.batch():
+        stash.a = 1
+        with stash.batch():
+            stash.b = 2
+            try:
+                with stash.batch():
+                    stash.c = 3
+                    raise ValueError
+            except ValueError:
+                pass
+            stash.d = 4
+    assert stash.to_dict() == {"a": 1, "b": 2, "d": 4}
+
+
+# -- failure handling -----------------------------------------------------------
+
+
+def test_failed_commit_rolls_back_and_leaves_stash_usable(
+    stash: Stash, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = stash._store
+    real_run = store._run
+
+    def failing_commit(sql: str, params: tuple[str, ...] = ()) -> Any:
+        if sql == "COMMIT":
+            raise StorageError("simulated commit failure")
+        return real_run(sql, params)
+
+    monkeypatch.setattr(store, "_run", failing_commit)
+    with pytest.raises(StorageError, match="simulated"), stash.batch():
+        stash.a = 1
+    monkeypatch.undo()
+    assert "a" not in stash
+    with stash.batch():  # no "transaction within a transaction"
+        stash.b = 2
+    assert stash.b == 2
+
+
+def test_close_inside_batch_does_not_mask_the_original_error(stash: Stash) -> None:
+    with pytest.raises(RuntimeError, match="original"), stash.batch():
+        stash.a = 1
+        stash.close()
+        raise RuntimeError("original")
+
+
+def test_close_inside_batch_then_clean_exit_raises_storage_error(stash: Stash) -> None:
+    with pytest.raises(StorageError, match="closed"), stash.batch():
+        stash.close()
+
+
+# -- asyncio -------------------------------------------------------------------------
+
+
+def test_other_asyncio_task_cannot_write_into_an_open_batch(stash: Stash) -> None:
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def batcher() -> None:
+            with stash.batch():
+                stash.a = 1
+                entered.set()
+                await release.wait()
+
+        async def writer() -> None:
+            await entered.wait()
+            try:
+                with pytest.raises(StashError, match="another asyncio task"):
+                    stash.b = 2
+            finally:
+                release.set()
+
+        await asyncio.gather(batcher(), writer())
+
+    asyncio.run(scenario())
+    assert stash.to_dict() == {"a": 1}
+
+
+def test_batch_inside_a_single_asyncio_task_works(stash: Stash) -> None:
+    async def scenario() -> None:
+        with stash.batch():
+            stash.a = 1
+            stash.tags = [1]
+            stash.tags.append(2)
+        stash.b = 2  # after the batch, writes are fine again
+
+    asyncio.run(scenario())
+    assert stash.to_dict() == {"a": 1, "b": 2, "tags": [1, 2]}
+
+
+# -- multiple processes --------------------------------------------------------------
+
+
+def _add_items(path: str, worker: int, count: int, use_batch: bool) -> None:
+    stash = Stash(path, timeout=30)
+    try:
+        for i in range(count):
+            item = f"{worker}-{i}"
+            while True:
+                try:
+                    if use_batch:
+                        with stash.batch():
+                            stash.seen.add(item)
+                    else:
+                        stash.seen.add(item)
+                    break
+                except ConflictError:
+                    continue  # someone else saved first: re-read and retry
+    finally:
+        stash.close()
+
+
+@pytest.mark.parametrize("use_batch", [True, False], ids=["batch", "retry-on-conflict"])
+def test_concurrent_processes_lose_no_updates(tmp_path: Path, use_batch: bool) -> None:
+    path = str(tmp_path / "shared.db")
+    with Stash(path) as stash:
+        stash.seen = set()
+    workers, count = 4, 25
+    context = multiprocessing.get_context("spawn")
+    processes = [
+        context.Process(target=_add_items, args=(path, worker, count, use_batch))
+        for worker in range(workers)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=120)
+        assert process.exitcode == 0
+    with Stash(path) as stash:
+        assert len(stash.seen) == workers * count
