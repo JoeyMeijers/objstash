@@ -1,6 +1,6 @@
 [project]
 name = "objstash"
-version = "0.4.0"
+dynamic = ["version"]
 description = "A persistent namespace backed by SQLite. Use Python objects, forget databases."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Topic :: Software Development :: Libraries",
     "Typing :: Typed",
@@ -32,6 +33,10 @@ Changelog = "https://github.com/JoeyMeijers/objstash/blob/main/CHANGELOG.md"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+# Single source of truth: objstash.__version__.
+path = "objstash/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["objstash"]
